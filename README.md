@@ -1,28 +1,91 @@
-# PipeQ
+<p align="center">
+  <img src="assets/pipeq.svg" alt="PipeQ logo" width="160">
+</p>
 
-A per-device equalizer for PipeWire. Each headphone output and microphone gets
-its own EQ, loaded **inside the device node** (`audioconvert.filter-graph`):
-no virtual sink, no moved streams, and your default device stays your hardware.
-That also means it does not get in the way of PipeDuck.
+<h1 align="center">PipeQ</h1>
+
+<p align="center">A per-device equalizer for PipeWire that leaves your default output alone.</p>
+
+<p align="center">
+  <a href="https://github.com/ErRusso/pipeq/actions/workflows/ci.yml"><img src="https://github.com/ErRusso/pipeq/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+</p>
+
+Each headphone output, speaker and microphone gets its own EQ, loaded **inside
+the device node** (PipeWire's `audioconvert.filter-graph`). There is no virtual
+sink to select and no stream is moved, so your default device stays your real
+hardware and other routing tools, such as
+[PipeDuck](https://github.com/ErRusso/pipeduck), keep working.
+
+![Frequency response graph with one numbered point per band](assets/response-graph.png)
+
+## Features
+
+- One profile per device, applied when it appears and again after PipeWire restarts.
+- A response graph you edit directly: drag a point for frequency and gain, scroll
+  on it for width, double-click to add a band, right-click to remove it.
+- Peak, low shelf, high shelf, low pass and high pass filters, up to 32 bands,
+  with a preamp.
+- Import of `ParametricEQ.txt` files, the format used by
+  [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
+- libadwaita settings window, tray icon and a "Start at login" switch.
+
+## Install
+
+Requirements: PipeWire with filter-graph support (tested on 1.6.12), GTK 4.10+,
+libadwaita 1.4+ and a StatusNotifierItem tray (GNOME needs the AppIndicator
+extension).
+
+To build you also need Rust 1.92+, `clang`, `pkg-config` and the development
+files for PipeWire, GTK 4 and libadwaita.
+
+```bash
+# Arch
+sudo pacman -S --needed rust clang pkgconf pipewire gtk4 libadwaita
+
+git clone https://github.com/ErRusso/pipeq
+cd pipeq
+make install      # into ~/.local; `make uninstall` removes it
+```
 
 ## Use
 
-    make install              # into ~/.local
-    pipeq                     # run in the tray
-    pipeq settings            # open the window
-    pipeq devices             # list devices (EQ marks the equalized ones)
-    pipeq import <device> ParametricEQ.txt   # AutoEq / EqualizerAPO
+```bash
+pipeq                                   # run in the tray and apply the EQ
+pipeq settings                          # open the window
+pipeq devices                           # list devices; "EQ" marks equalized ones
+pipeq import <device> ParametricEQ.txt  # load a profile into a device
+```
 
-In the window, drag a point on the response graph to change frequency and gain,
-scroll on it to change Q, double-click to add a band and right-click to remove
-one. The curve shows the bands only, without the preamp.
+For measured headphone profiles, find your model in
+[AutoEq's results](https://github.com/jaakkopasanen/AutoEq/tree/master/results),
+download its `ParametricEQ.txt` and import it.
 
-Settings live in `~/.config/pipeq/config.toml` and are reloaded when edited.
-The EQ is active while PipeQ runs and removed when it quits. If it is killed,
-the EQ stays until PipeWire restarts or PipeQ runs again.
+Settings live in `~/.config/pipeq/config.toml` and are reloaded when edited:
 
-## Limits
+```toml
+enabled = true
 
-* Headphones and speakers sharing one jack are one device, so one profile.
-* The device's monitor (used by screen recorders) carries the audio before EQ.
-* Needs PipeWire with filter-graph support (tested on 1.6.12).
+[devices."alsa_output.pci-0000_00_1f.3.analog-stereo"]
+label = "Headphones"
+enabled = true
+preamp = -4.0
+
+[[devices."alsa_output.pci-0000_00_1f.3.analog-stereo".bands]]
+kind = "peak"       # peak, lowshelf, highshelf, lowpass, highpass
+freq = 60.0
+gain = 4.0
+q = 1.0
+```
+
+## Good to know
+
+- The EQ is active while PipeQ runs and removed when it quits. If it is killed,
+  the EQ stays until PipeWire restarts or PipeQ runs again.
+- Headphones and speakers sharing one jack are one device, so one profile.
+- A device's monitor (used by screen recorders) carries the audio before EQ.
+- The graph shows the bands only, without the preamp.
+
+## License
+
+[MIT](LICENSE)

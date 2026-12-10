@@ -6,7 +6,13 @@ all:
 install: all
 	install -Dm755 target/release/pipeq $(DESTDIR)$(PREFIX)/bin/pipeq
 	install -Dm644 data/io.github.errusso.PipeQ.desktop $(DESTDIR)$(PREFIX)/share/applications/io.github.errusso.PipeQ.desktop
+	install -Dm644 assets/pipeq.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/pipeq.svg
 	# ~/.local/bin is not always on the desktop session's PATH.
 	sed -i 's|^Exec=pipeq|Exec=$(PREFIX)/bin/pipeq|' $(DESTDIR)$(PREFIX)/share/applications/io.github.errusso.PipeQ.desktop
 
-.PHONY: all install
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/pipeq
+	rm -f $(DESTDIR)$(PREFIX)/share/applications/io.github.errusso.PipeQ.desktop
+	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/pipeq.svg
+
+.PHONY: all install uninstall
