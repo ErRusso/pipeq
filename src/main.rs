@@ -2,6 +2,7 @@ mod audio;
 mod autostart;
 mod config;
 mod curve;
+mod effects;
 mod graph;
 mod import;
 mod state;
@@ -10,7 +11,8 @@ mod ui;
 
 use adw::prelude::*;
 use anyhow::{Context, Result, bail};
-use config::Config;
+use config::{Config, Profile};
+use effects::Plugins;
 use gtk::{gio, glib};
 use ksni::blocking::TrayMethods;
 use state::Shared;
@@ -30,6 +32,7 @@ Usage: pipeq [COMMAND]
   settings               open the settings window
   devices                list hardware outputs and microphones
   import <device> <file> load a ParametricEQ.txt into a device's profile
+  studio <mic>           make a microphone sound like a studio mic
   config-path            print the configuration file path";
 
 fn main() -> Result<()> {
@@ -44,6 +47,7 @@ fn main() -> Result<()> {
         ["settings"] => run(true),
         ["devices"] => devices(),
         ["import", device, file] => import_file(device, file),
+        ["studio", device] => studio(device),
         ["config-path"] => {
             println!("{}", config::path().display());
             Ok(())
@@ -81,6 +85,33 @@ fn devices() -> Result<()> {
 
 fn import_file(device: &str, file: &str) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("could not read {file}"))?;
+    let bands = edit_device(device, |p| {
+        p.enabled = true;
+        import::apply(p, &text)?;
+        Ok(p.bands.len())
+    })?;
+    println!("imported {bands} bands into {device}");
+    Ok(())
+}
+
+fn studio(device: &str) -> Result<()> {
+    edit_device(device, |p| {
+        p.studio();
+        Ok(())
+    })?;
+    println!("studio sound set on {device}");
+    let plugins = Plugins::installed();
+    if !plugins.rnnoise {
+        println!("install noise-suppression-for-voice for noise removal");
+    }
+    if !plugins.lsp {
+        println!("install lsp-plugins-lv2 for the gate, compressor, de-esser and limiter");
+    }
+    Ok(())
+}
+
+/// Changes one device's profile in the file; a running instance picks it up.
+fn edit_device<T>(device: &str, change: impl FnOnce(&mut Profile) -> Result<T>) -> Result<T> {
     let path = config::path();
     let mut config = Config::load(&path)?;
     let found = connected_devices().into_iter().find(|d| d.name == device);
@@ -91,14 +122,9 @@ fn import_file(device: &str, file: &str) -> Result<()> {
     if let Some(d) = found {
         profile.label = d.description;
     }
-    profile.enabled = true;
-    import::apply(profile, &text)?;
+    let out = change(profile)?;
     config.save(&path)?;
-    println!(
-        "imported {} bands into {device}",
-        config.devices[device].bands.len()
-    );
-    Ok(())
+    Ok(out)
 }
 
 struct Running {

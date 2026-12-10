@@ -101,6 +101,15 @@ impl Shared {
         changed
     }
 
+    /// Whether a device is a microphone. An unplugged one is told by its name.
+    pub fn is_input(&self, name: &str) -> bool {
+        let devices = self.0.devices.borrow();
+        match devices.iter().find(|d| d.name == name) {
+            Some(d) => d.input,
+            None => name.starts_with("alsa_input.") || name.starts_with("bluez_input."),
+        }
+    }
+
     pub fn label(&self, name: &str) -> String {
         let devices = self.0.devices.borrow();
         match devices.iter().find(|d| d.name == name) {
@@ -121,10 +130,7 @@ impl Shared {
         let devices = self.0.devices.borrow();
         let mut out: Vec<(String, String)> = devices
             .iter()
-            .map(|d| {
-                let kind = if d.input { "Mic" } else { "Output" };
-                (d.name.clone(), format!("{kind}: {}", d.description))
-            })
+            .map(|d| (d.name.clone(), d.description.clone()))
             .collect();
         for (name, p) in &self.0.config.borrow().devices {
             if !devices.iter().any(|d| &d.name == name) {

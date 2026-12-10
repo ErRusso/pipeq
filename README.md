@@ -26,11 +26,30 @@ hardware and other routing tools, such as
   on it for width, double-click to add a band, right-click to remove it.
 - Peak, low shelf, high shelf, low pass and high pass filters, up to 32 bands,
   with a preamp.
+- Microphone effects: noise removal, noise gate, compressor, de-esser and
+  limiter, and a one-click "Studio sound" preset. Noise removal needs
+  [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
+  (Arch: `noise-suppression-for-voice`), the others the
+  [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
-- libadwaita settings window, tray icon and a "Start at login" switch.
+- libadwaita settings window with separate Output and Microphone tabs, a tray
+  icon and a "Start at login" option.
 
 ## Install
+
+### Arch Linux
+
+```bash
+git clone https://github.com/ErRusso/pipeq
+cd pipeq
+make package      # builds packaging/arch/pipeq/pipeq-*.pkg.tar.zst
+sudo pacman -U packaging/arch/pipeq/pipeq-[0-9]*.pkg.tar.zst
+```
+
+`packaging/arch/pipeq-git` builds the latest commit.
+
+### From source
 
 Requirements: PipeWire with filter-graph support (tested on 1.6.12), GTK 4.10+,
 libadwaita 1.4+ and a StatusNotifierItem tray (GNOME needs the AppIndicator
@@ -55,6 +74,7 @@ pipeq                                   # run in the tray and apply the EQ
 pipeq settings                          # open the window
 pipeq devices                           # list devices; "EQ" marks equalized ones
 pipeq import <device> ParametricEQ.txt  # load a profile into a device
+pipeq studio <mic>                      # studio sound on a microphone
 ```
 
 For measured headphone profiles, find your model in
@@ -78,8 +98,23 @@ gain = 4.0
 q = 1.0
 ```
 
+Microphone effects are optional tables in a device's profile; leave one out to
+switch it off:
+
+```toml
+[devices."alsa_input.usb-Example.mono-fallback".compressor]
+threshold = -26.0   # dB
+ratio = 3.0
+makeup = 4.0        # dB
+```
+
+The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser` (`threshold`,
+`freq`) and `limiter` (`ceiling`).
+
 ## Good to know
 
+- The studio preset's levels suit a mic peaking around -17 dB. For a quieter or
+  louder one, adjust the gate and compressor thresholds.
 - The EQ is active while PipeQ runs and removed when it quits. If it is killed,
   the EQ stays until PipeWire restarts or PipeQ runs again.
 - Headphones and speakers sharing one jack are one device, so one profile.

@@ -15,4 +15,14 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/io.github.errusso.PipeQ.desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/pipeq.svg
 
-.PHONY: all install uninstall
+# Source tarball of the working tree, where packaging/arch/pipeq builds it.
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+
+dist:
+	git ls-files -z --cached --others --exclude-standard | tar --null -T - \
+		--transform 's,^,pipeq-$(VERSION)/,' -czf packaging/arch/pipeq/pipeq-$(VERSION).tar.gz
+
+package: dist
+	cd packaging/arch/pipeq && makepkg -f
+
+.PHONY: all install uninstall dist package

@@ -1,5 +1,6 @@
 //! EQ profiles, one per device (`node.name`), stored as TOML.
 
+use crate::effects::{self, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins, Stage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,6 +102,12 @@ pub struct Profile {
     pub enabled: bool,
     pub preamp: f64,
     pub bands: Vec<Band>,
+    /// Effects, off when absent.
+    pub denoise: Option<Denoise>,
+    pub gate: Option<Gate>,
+    pub compressor: Option<Compressor>,
+    pub deesser: Option<DeEsser>,
+    pub limiter: Option<Limiter>,
 }
 
 impl Default for Profile {
@@ -110,6 +117,11 @@ impl Default for Profile {
             enabled: true,
             preamp: 0.0,
             bands: Vec::new(),
+            denoise: None,
+            gate: None,
+            compressor: None,
+            deesser: None,
+            limiter: None,
         }
     }
 }
@@ -121,43 +133,131 @@ impl Profile {
         for b in &mut self.bands {
             *b = b.clamped();
         }
+        self.denoise.iter_mut().for_each(Denoise::normalize);
+        self.gate.iter_mut().for_each(Gate::normalize);
+        self.compressor.iter_mut().for_each(Compressor::normalize);
+        self.deesser.iter_mut().for_each(DeEsser::normalize);
+        self.limiter.iter_mut().for_each(Limiter::normalize);
+    }
+
+    /// Replaces the sound with a "studio microphone" chain: rumble and mud cut,
+    /// presence and air added, noise removed, then gate, compressor, de-esser and limiter.
+    pub fn studio(&mut self) {
+        let band = |kind, freq, gain, q| Band {
+            kind,
+            freq,
+            gain,
+            q,
+        };
+        self.enabled = true;
+        self.preamp = 0.0;
+        self.bands = vec![
+            band(Kind::HighPass, 80.0, 0.0, 0.7),
+            band(Kind::Peak, 250.0, -2.5, 1.0),
+            band(Kind::Peak, 600.0, -1.5, 1.4),
+            band(Kind::Peak, 4500.0, 3.0, 0.9),
+            band(Kind::HighShelf, 11000.0, 0.0, 0.7),
+        ];
+        self.denoise = Some(Denoise::default());
+        self.gate = Some(Gate::default());
+        self.compressor = Some(Compressor::default());
+        self.deesser = Some(DeEsser::default());
+        self.limiter = Some(Limiter::default());
     }
 
     /// The `filter.graph` description PipeWire loads into the device node:
-    /// a preamp (a high shelf at 0 Hz is a flat gain) followed by the bands.
-    pub fn graph(&self) -> Graph {
+    /// a preamp (a high shelf at 0 Hz is a flat gain), noise removal, the bands,
+    /// then the other effects. `plugins` says which of those can be loaded.
+    pub fn graph(&self, plugins: Plugins) -> Graph {
         let mut p = self.clone();
         p.normalize();
-        let mut nodes = format!(
-            "{{ type = builtin name = pre label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {:.3} }} }}",
-            p.preamp
-        );
-        let mut links = String::new();
-        let mut prev = "pre".to_string();
-        for (i, b) in p.bands.iter().enumerate() {
-            let name = format!("b{i}");
-            nodes.push_str(&format!(
-                " {{ type = builtin name = {name} label = {} control = {{ Freq = {:.3} Q = {:.3} Gain = {:.3} }} }}",
-                b.kind.builtin(),
-                b.freq,
-                b.q,
-                b.gain
-            ));
-            links.push_str(&format!(
-                "{{ output = \"{prev}:Out\" input = \"{name}:In\" }} "
-            ));
-            prev = name;
+        let mut chain = Chain::new(p.preamp);
+        if let Some(d) = p.denoise.filter(|_| plugins.rnnoise) {
+            chain.effect(effects::denoise_stage(d));
         }
-        let mut controls = vec![("pre:Gain".to_string(), p.preamp as f32)];
         for (i, b) in p.bands.iter().enumerate() {
-            for (control, value) in [("Freq", b.freq), ("Q", b.q), ("Gain", b.gain)] {
-                controls.push((format!("b{i}:{control}"), value as f32));
+            chain.band(i, b);
+        }
+        if plugins.lsp {
+            for s in effects::stages(p.gate, p.compressor, p.deesser, p.limiter) {
+                chain.effect(s);
             }
         }
+        chain.finish()
+    }
+}
+
+/// A graph being built, one node after the other.
+struct Chain {
+    nodes: String,
+    links: String,
+    /// The last node and the name of its output port.
+    last: (String, &'static str),
+    shape: Vec<&'static str>,
+    controls: Vec<(String, f32)>,
+}
+
+impl Chain {
+    fn new(preamp: f64) -> Self {
+        Self {
+            nodes: format!(
+                "{{ type = builtin name = pre label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {preamp:.3} }} }}"
+            ),
+            links: String::new(),
+            last: ("pre".to_string(), "Out"),
+            shape: Vec::new(),
+            controls: vec![("pre:Gain".to_string(), preamp as f32)],
+        }
+    }
+
+    fn link(&mut self, name: &str, input: &str, output: &'static str) {
+        let (from, port) = &self.last;
+        self.links.push_str(&format!(
+            "{{ output = \"{from}:{port}\" input = \"{name}:{input}\" }} "
+        ));
+        self.last = (name.to_string(), output);
+    }
+
+    fn band(&mut self, i: usize, b: &Band) {
+        let name = format!("b{i}");
+        self.nodes.push_str(&format!(
+            " {{ type = builtin name = {name} label = {} control = {{ Freq = {:.3} Q = {:.3} Gain = {:.3} }} }}",
+            b.kind.builtin(),
+            b.freq,
+            b.q,
+            b.gain
+        ));
+        self.link(&name, "In", "Out");
+        self.shape.push(b.kind.builtin());
+        for (control, value) in [("Freq", b.freq), ("Q", b.q), ("Gain", b.gain)] {
+            self.controls
+                .push((format!("{name}:{control}"), value as f32));
+        }
+    }
+
+    fn effect(&mut self, s: Stage) {
+        let values: String = s
+            .fixed
+            .iter()
+            .chain(&s.controls)
+            .map(|(port, value)| format!("\"{port}\" = {value:.6} "))
+            .collect();
+        self.nodes.push_str(&format!(
+            " {{ {} name = {} control = {{ {values}}} }}",
+            s.plugin, s.name
+        ));
+        self.link(s.name, s.input, s.output);
+        self.shape.push(s.name);
+        for (port, value) in s.controls {
+            self.controls.push((format!("{}:{port}", s.name), value));
+        }
+    }
+
+    fn finish(self) -> Graph {
         Graph {
-            text: format!("{{ nodes = [ {nodes} ] links = [ {links}] }}"),
-            shape: p.bands.iter().map(|b| b.kind.builtin()).collect(),
-            controls,
+            text: format!("{{ nodes = [ {} ] links = [ {}] }}", self.nodes, self.links),
+            shape: self.shape,
+            controls: self.controls,
         }
     }
 }
@@ -183,7 +283,12 @@ impl Config {
     pub fn desired(&self) -> BTreeMap<String, Option<Graph>> {
         self.devices
             .iter()
-            .map(|(n, p)| (n.clone(), (self.enabled && p.enabled).then(|| p.graph())))
+            .map(|(n, p)| {
+                (
+                    n.clone(),
+                    (self.enabled && p.enabled).then(|| p.graph(Plugins::installed())),
+                )
+            })
             .collect()
     }
 
@@ -227,6 +332,11 @@ pub fn path() -> PathBuf {
 mod tests {
     use super::*;
 
+    const ALL: Plugins = Plugins {
+        lsp: true,
+        rnnoise: true,
+    };
+
     #[test]
     fn graph_chains_preamp_and_bands() {
         let p = Profile {
@@ -234,7 +344,7 @@ mod tests {
             bands: vec![Band::default(), Band::default()],
             ..Default::default()
         };
-        let g = p.graph().text;
+        let g = p.graph(ALL).text;
         assert!(g.contains("name = pre label = bq_highshelf") && g.contains("Gain = -4.000"));
         assert!(g.contains("output = \"pre:Out\" input = \"b0:In\""));
         assert!(g.contains("output = \"b0:Out\" input = \"b1:In\""));
@@ -246,12 +356,48 @@ mod tests {
             bands: vec![Band::default()],
             ..Default::default()
         };
-        let before = p.graph();
+        let before = p.graph(ALL);
         p.bands[0].gain = 3.0;
-        assert_eq!(p.graph().shape, before.shape);
-        assert!(p.graph().controls.contains(&("b0:Gain".into(), 3.0)));
+        assert_eq!(p.graph(ALL).shape, before.shape);
+        assert!(p.graph(ALL).controls.contains(&("b0:Gain".into(), 3.0)));
         p.bands[0].kind = Kind::LowShelf;
-        assert_ne!(p.graph().shape, before.shape);
+        assert_ne!(p.graph(ALL).shape, before.shape);
+    }
+
+    #[test]
+    fn effects_follow_the_bands() {
+        let mut p = Profile::default();
+        p.studio();
+        let g = p.graph(ALL);
+        assert!(
+            g.text
+                .contains("output = \"pre:Out\" input = \"denoise:Input\"")
+        );
+        assert!(
+            g.text
+                .contains("output = \"denoise:Output\" input = \"b0:In\"")
+        );
+        assert!(g.text.contains("output = \"b4:Out\" input = \"gate:in\""));
+        assert!(g.text.contains("output = \"gate:out\" input = \"comp:in\""));
+        assert!(
+            g.text
+                .contains("output = \"deess:out\" input = \"limit:in\"")
+        );
+        assert!(g.controls.iter().any(|c| c.0 == "comp:mk" && c.1 > 1.5));
+        // Without the plugins the EQ still loads.
+        assert!(!p.graph(Plugins::default()).text.contains("lv2"));
+        p.gate = None;
+        assert_ne!(p.graph(ALL).shape, g.shape);
+    }
+
+    #[test]
+    fn studio_profile_round_trips() {
+        let mut c = Config::default();
+        let mut p = Profile::default();
+        p.studio();
+        c.devices.insert("alsa_input.x".into(), p);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
     }
 
     #[test]

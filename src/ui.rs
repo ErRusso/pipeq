@@ -1,7 +1,8 @@
-//! The libadwaita settings window.
+//! The libadwaita settings window: one tab for outputs, one for microphones.
 
 use crate::autostart;
 use crate::config::{Band, Kind, MAX_BANDS, Profile};
+use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
 use crate::graph::{self, Area};
 use crate::import;
 use crate::state::Shared;
@@ -11,14 +12,31 @@ use std::rc::Rc;
 
 pub struct Window {
     shared: Shared,
-    pub window: adw::PreferencesWindow,
-    master: adw::SwitchRow,
+    pub window: adw::ApplicationWindow,
+    master: gtk::Switch,
+    off: adw::Banner,
+    pages: [Rc<Page>; 2],
+    /// Set while the master switch is filled from the config.
+    loading: Cell<bool>,
+}
+
+/// Everything about one kind of device.
+struct Page {
+    shared: Shared,
+    input: bool,
+    toasts: adw::ToastOverlay,
+    root: adw::PreferencesPage,
+    /// Shown instead of the settings when there is no such device.
+    empty: adw::StatusPage,
+    stack: gtk::Stack,
     device_row: adw::ComboRow,
     device_on: adw::SwitchRow,
     preamp: adw::SpinRow,
     graph: gtk::DrawingArea,
     values: adw::ExpanderRow,
     band_rows: RefCell<Vec<BandRow>>,
+    /// Empty for outputs.
+    effects: Vec<Effect>,
     /// Band under the pointer or being dragged.
     active: Cell<Option<usize>>,
     /// `node.name` of each entry in the device list.
@@ -36,6 +54,101 @@ struct BandRow {
 
 type Setter = fn(&mut Band, f64);
 
+/// One value of an effect: title, range, step, decimals, and how to reach it.
+struct Param {
+    title: &'static str,
+    range: (f64, f64, f64, u32),
+    get: fn(&Profile) -> f64,
+    set: fn(&mut Profile, f64),
+}
+
+struct Effect {
+    row: adw::ExpanderRow,
+    on: fn(&Profile) -> bool,
+    switch: fn(&mut Profile, bool),
+    params: Vec<(adw::SpinRow, Param)>,
+}
+
+/// A value of an optional effect; shows the default while it is off.
+macro_rules! param {
+    ($title:literal, $range:expr, $effect:ident, $field:ident) => {
+        Param {
+            title: $title,
+            range: $range,
+            get: |p| p.$effect.unwrap_or_default().$field,
+            set: |p, v| p.$effect.iter_mut().for_each(|e| e.$field = v),
+        }
+    };
+}
+
+macro_rules! effect {
+    ($title:literal, $subtitle:literal, $effect:ident: $type:ty, [$($param:expr),+]) => {
+        effect_row(
+            $title,
+            $subtitle,
+            |p| p.$effect.is_some(),
+            |p, on| p.$effect = on.then(|| p.$effect.unwrap_or_else(<$type>::default)),
+            vec![$($param),+],
+        )
+    };
+}
+
+fn effect_row(
+    title: &str,
+    subtitle: &str,
+    on: fn(&Profile) -> bool,
+    switch: fn(&mut Profile, bool),
+    params: Vec<Param>,
+) -> Effect {
+    let row = adw::ExpanderRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .show_enable_switch(true)
+        .enable_expansion(false)
+        .build();
+    let params = params
+        .into_iter()
+        .map(|param| {
+            let (min, max, step, digits) = param.range;
+            let spin = adw::SpinRow::with_range(min, max, step);
+            spin.set_title(param.title);
+            spin.set_digits(digits);
+            row.add_row(&spin);
+            (spin, param)
+        })
+        .collect();
+    Effect {
+        row,
+        on,
+        switch,
+        params,
+    }
+}
+
+fn effects_list() -> Vec<Effect> {
+    vec![
+        effect!("Noise removal", "Remove hiss and fans, also while you speak", denoise: Denoise, [
+            param!("Mute below voice probability (%)", (0.0, 99.0, 5.0, 0), denoise, vad)
+        ]),
+        effect!("Noise gate", "Quieten the room between words", gate: Gate, [
+            param!("Threshold (dB)", (-80.0, 0.0, 1.0, 0), gate, threshold),
+            param!("Gain when closed (dB)", (-60.0, 0.0, 1.0, 0), gate, reduction)
+        ]),
+        effect!("Compressor", "Even out loud and quiet speech", compressor: Compressor, [
+            param!("Threshold (dB)", (-60.0, 0.0, 1.0, 0), compressor, threshold),
+            param!("Ratio", (1.0, 20.0, 0.5, 1), compressor, ratio),
+            param!("Makeup gain (dB)", (0.0, 24.0, 0.5, 1), compressor, makeup)
+        ]),
+        effect!("De-esser", "Tame harsh “s” sounds", deesser: DeEsser, [
+            param!("Threshold (dB)", (-60.0, 0.0, 1.0, 0), deesser, threshold),
+            param!("Frequency (Hz)", (2000.0, 10000.0, 100.0, 0), deesser, freq)
+        ]),
+        effect!("Limiter", "Stop peaks from clipping", limiter: Limiter, [
+            param!("Ceiling (dB)", (-24.0, 0.0, 0.5, 1), limiter, ceiling)
+        ]),
+    ]
+}
+
 fn spin(min: f64, max: f64, step: f64, digits: u32, value: f64) -> gtk::SpinButton {
     let s = gtk::SpinButton::with_range(min, max, step);
     s.set_digits(digits);
@@ -46,38 +159,207 @@ fn spin(min: f64, max: f64, step: f64, digits: u32, value: f64) -> gtk::SpinButt
 
 impl Window {
     pub fn new(app: &adw::Application, shared: Shared) -> Rc<Self> {
-        let window = adw::PreferencesWindow::builder()
-            .application(app)
-            .title("PipeQ")
-            .default_width(720)
-            .default_height(760)
-            .hide_on_close(true)
-            .build();
-        let page = adw::PreferencesPage::new();
+        let toasts = adw::ToastOverlay::new();
+        let pages = [false, true].map(|input| Page::new(input, shared.clone(), toasts.clone()));
 
-        let general = adw::PreferencesGroup::new();
-        let master = adw::SwitchRow::builder()
-            .title("Equalizer")
-            .subtitle("All devices")
+        let views = adw::ViewStack::new();
+        for (page, title, icon) in [
+            (&pages[0], "Output", "audio-headphones-symbolic"),
+            (&pages[1], "Microphone", "audio-input-microphone-symbolic"),
+        ] {
+            views.add_titled_with_icon(&page.stack, Some(title), title, icon);
+        }
+
+        let master = gtk::Switch::builder()
+            .valign(gtk::Align::Center)
+            .tooltip_text("Turn PipeQ on or off for all devices")
             .build();
-        let login = adw::SwitchRow::builder()
-            .title("Start at login")
+        master.update_property(&[gtk::accessible::Property::Label("PipeQ on")]);
+        let login = gtk::CheckButton::builder()
+            .label("Start at login")
             .active(autostart::enabled())
             .build();
-        general.add(&master);
-        general.add(&login);
+        let popover = gtk::Popover::builder().child(&login).build();
+        let menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Options")
+            .popover(&popover)
+            .build();
+        let header = adw::HeaderBar::builder()
+            .title_widget(
+                &adw::ViewSwitcher::builder()
+                    .stack(&views)
+                    .policy(adw::ViewSwitcherPolicy::Wide)
+                    .build(),
+            )
+            .build();
+        header.pack_start(&master);
+        header.pack_end(&menu);
 
-        let device = adw::PreferencesGroup::builder().title("Device").build();
+        let off = adw::Banner::builder()
+            .title("PipeQ is off: all devices sound unprocessed")
+            .button_label("Turn on")
+            .build();
+
+        toasts.set_child(Some(&views));
+        let body = adw::ToolbarView::new();
+        body.add_top_bar(&header);
+        body.add_top_bar(&off);
+        body.set_content(Some(&toasts));
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("PipeQ")
+            .content(&body)
+            .default_width(760)
+            .default_height(820)
+            .hide_on_close(true)
+            .build();
+
+        let ui = Rc::new(Window {
+            shared,
+            window,
+            master,
+            off,
+            pages,
+            loading: Cell::new(false),
+        });
+
+        let weak = Rc::downgrade(&ui);
+        ui.master.connect_active_notify(move |switch| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.loading.get() {
+                ui.shared.edit(|c| c.enabled = switch.is_active());
+            }
+            ui.off.set_revealed(!switch.is_active());
+            ui.pages.iter().for_each(|p| p.graph.queue_draw());
+        });
+        let master = ui.master.clone();
+        ui.off
+            .connect_button_clicked(move |_| master.set_active(true));
+        let weak = Rc::downgrade(&ui);
+        login.connect_toggled(move |button| {
+            if let Err(e) = autostart::set(button.is_active())
+                && let Some(ui) = weak.upgrade()
+            {
+                ui.pages[0].toast(&format!("Could not change autostart: {e:#}"));
+            }
+        });
+
+        ui.refresh();
+        ui
+    }
+
+    /// Re-reads the device list and the configuration.
+    pub fn refresh(&self) {
+        let enabled = self.shared.config().enabled;
+        self.loading.set(true);
+        self.master.set_active(enabled);
+        self.loading.set(false);
+        self.off.set_revealed(!enabled);
+        self.pages.iter().for_each(Page::refresh);
+    }
+}
+
+impl Page {
+    fn new(input: bool, shared: Shared, toasts: adw::ToastOverlay) -> Rc<Self> {
+        let root = adw::PreferencesPage::new();
+
+        let device = adw::PreferencesGroup::new();
         let device_row = adw::ComboRow::builder()
-            .title("Headphones, speakers or microphone")
+            .title(if input {
+                "Microphone"
+            } else {
+                "Headphones or speakers"
+            })
             .build();
         let device_on = adw::SwitchRow::builder()
-            .title("Equalize this device")
+            .title(if input {
+                "Process this microphone"
+            } else {
+                "Equalize this device"
+            })
             .build();
+        device_row.set_use_subtitle(true);
+        device.add(&device_row);
+        device.add(&device_on);
+        root.add(&device);
+
+        let effects = if input { effects_list() } else { Vec::new() };
+        let studio_button = gtk::Button::builder()
+            .label("Apply")
+            .valign(gtk::Align::Center)
+            .css_classes(["suggested-action"])
+            .build();
+        if input {
+            let preset = adw::PreferencesGroup::new();
+            let row = adw::ActionRow::builder()
+                .title("Studio sound")
+                .subtitle("One click: clean, clear and even, like a studio microphone")
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name("starred-symbolic"));
+            row.add_suffix(&studio_button);
+            preset.add(&row);
+            root.add(&preset);
+
+            let group = adw::PreferencesGroup::builder().title("Effects").build();
+            let plugins = Plugins::installed();
+            for (i, e) in effects.iter().enumerate() {
+                // The first is noise removal, the rest come from LSP.
+                e.row
+                    .set_sensitive(if i == 0 { plugins.rnnoise } else { plugins.lsp });
+                group.add(&e.row);
+            }
+            let missing: Vec<&str> = [
+                (!plugins.rnnoise).then_some("noise-suppression-for-voice"),
+                (!plugins.lsp).then_some("lsp-plugins-lv2"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !missing.is_empty() {
+                let text = format!("For all effects, install {}", missing.join(" and "));
+                group.set_description(Some(&text));
+            }
+            root.add(&group);
+        }
+
+        let bands = adw::PreferencesGroup::builder()
+            .title(if input { "Tone" } else { "Equalizer" })
+            .description("Drag a point to shape the sound. Double-click to add, right-click to remove, scroll for width.")
+            .build();
+        let add = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name("list-add-symbolic")
+                    .label("Add band")
+                    .build(),
+            )
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        bands.set_header_suffix(Some(&add));
+        let graph = gtk::DrawingArea::builder()
+            .content_height(280)
+            .hexpand(true)
+            .build();
+        graph.update_property(&[gtk::accessible::Property::Label(
+            "Frequency response. The same values can be edited under Bands.",
+        )]);
+        let card = gtk::Frame::builder()
+            .child(&graph)
+            .css_classes(["card"])
+            .margin_bottom(12)
+            .build();
+        bands.add(&card);
+
         let preamp = adw::SpinRow::with_range(-24.0, 20.0, 0.5);
         preamp.set_title("Preamp (dB)");
         preamp.set_subtitle("Lower it when boosting, to avoid clipping");
         preamp.set_digits(1);
+        let values = adw::ExpanderRow::builder()
+            .title("Bands")
+            .subtitle("Type · Hz · dB · Q")
+            .build();
         let import_row = adw::ActionRow::builder()
             .title("Import ParametricEQ.txt")
             .subtitle("AutoEq / EqualizerAPO format; replaces the bands")
@@ -87,80 +369,55 @@ impl Window {
             .valign(gtk::Align::Center)
             .build();
         import_row.add_suffix(&import_button);
-        device.add(&device_row);
-        device.add(&device_on);
-        device.add(&preamp);
-        device.add(&import_row);
-
-        let bands = adw::PreferencesGroup::builder()
-            .title("Bands")
-            .description("Drag a point · scroll on it for width · double-click to add · right-click to remove")
-            .build();
-        let add = gtk::Button::builder()
-            .icon_name("list-add-symbolic")
-            .tooltip_text("Add band")
-            .build();
-        bands.set_header_suffix(Some(&add));
-        let graph = gtk::DrawingArea::builder()
-            .content_height(300)
-            .hexpand(true)
-            .build();
-        graph.update_property(&[gtk::accessible::Property::Label(
-            "Frequency response. The same values can be edited under Exact values.",
-        )]);
-        let card = gtk::Frame::builder()
-            .child(&graph)
-            .css_classes(["card"])
-            .margin_bottom(12)
-            .build();
-        bands.add(&card);
-        let values = adw::ExpanderRow::builder()
-            .title("Exact values")
-            .subtitle("Type · Hz · dB · Q")
-            .build();
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .css_classes(["boxed-list"])
             .build();
+        list.append(&preamp);
         list.append(&values);
+        // AutoEq measures headphones, so importing is for outputs.
+        if !input {
+            list.append(&import_row);
+        }
         bands.add(&list);
+        root.add(&bands);
 
-        page.add(&general);
-        page.add(&device);
-        page.add(&bands);
-        window.add(&page);
+        let empty = adw::StatusPage::builder()
+            .icon_name(if input {
+                "audio-input-microphone-symbolic"
+            } else {
+                "audio-headphones-symbolic"
+            })
+            .title(if input {
+                "No microphone"
+            } else {
+                "No headphones or speakers"
+            })
+            .description("Plug one in and it shows up here.")
+            .build();
+        let stack = gtk::Stack::new();
+        stack.add_child(&root);
+        stack.add_child(&empty);
 
-        let ui = Rc::new(Window {
+        let ui = Rc::new(Page {
             shared,
-            window,
-            master,
+            input,
+            toasts,
+            root,
+            empty,
+            stack,
             device_row,
             device_on,
             preamp,
             graph,
             values,
             band_rows: Default::default(),
+            effects,
             active: Cell::new(None),
             names: Default::default(),
             loading: Cell::new(false),
         });
 
-        let weak = Rc::downgrade(&ui);
-        ui.master.connect_active_notify(move |row| {
-            let Some(ui) = weak.upgrade() else { return };
-            if !ui.loading.get() {
-                ui.shared.edit(|c| c.enabled = row.is_active());
-            }
-            ui.graph.queue_draw();
-        });
-        let weak = Rc::downgrade(&ui);
-        login.connect_active_notify(move |row| {
-            if let Err(e) = autostart::set(row.is_active())
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.toast(&format!("Could not change autostart: {e:#}"));
-            }
-        });
         let weak = Rc::downgrade(&ui);
         ui.device_row.connect_selected_notify(move |_| {
             let Some(ui) = weak.upgrade() else { return };
@@ -179,6 +436,28 @@ impl Window {
             ui.edit_profile(|p| p.preamp = row.value());
         });
         let weak = Rc::downgrade(&ui);
+        studio_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.apply_studio();
+            }
+        });
+        for (i, effect) in ui.effects.iter().enumerate() {
+            let weak = Rc::downgrade(&ui);
+            effect.row.connect_enable_expansion_notify(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let on = row.enables_expansion();
+                ui.edit_profile(|p| (ui.effects[i].switch)(p, on));
+            });
+            for (j, (spin, _)) in effect.params.iter().enumerate() {
+                let weak = Rc::downgrade(&ui);
+                spin.connect_value_notify(move |s| {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let set = ui.effects[i].params[j].1.set;
+                    ui.edit_profile(|p| set(p, s.value()));
+                });
+            }
+        }
+        let weak = Rc::downgrade(&ui);
         add.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else { return };
             ui.edit_profile(|p| {
@@ -194,8 +473,8 @@ impl Window {
             let dialog = gtk::FileDialog::builder()
                 .title("Import ParametricEQ.txt")
                 .build();
-            let parent = ui.window.clone();
-            dialog.open(Some(&parent), gtk::gio::Cancellable::NONE, move |file| {
+            let parent = ui.root.root().and_downcast::<gtk::Window>();
+            dialog.open(parent.as_ref(), gtk::gio::Cancellable::NONE, move |file| {
                 let Some(path) = file.ok().and_then(|f| f.path()) else {
                     return;
                 };
@@ -217,12 +496,41 @@ impl Window {
         });
 
         ui.connect_graph();
-        ui.refresh();
         ui
     }
 
     fn toast(&self, message: &str) {
-        self.window.add_toast(adw::Toast::new(message));
+        self.toasts.add_toast(adw::Toast::new(message));
+    }
+
+    /// The preset replaces the sound, so offer the way back.
+    fn apply_studio(self: &Rc<Self>) {
+        let Some(name) = self.selected() else { return };
+        let before = self
+            .shared
+            .config()
+            .devices
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| Profile {
+                enabled: false,
+                ..Profile::default()
+            });
+        self.edit_profile(Profile::studio);
+        self.show_profile();
+        let toast = adw::Toast::builder()
+            .title("Studio sound applied")
+            .button_label("Undo")
+            .build();
+        let weak = Rc::downgrade(self);
+        toast.connect_button_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.shared.edit(|c| {
+                c.devices.insert(name.clone(), before.clone());
+            });
+            ui.show_profile();
+        });
+        self.toasts.add_toast(toast);
     }
 
     fn selected(&self) -> Option<String> {
@@ -307,7 +615,7 @@ impl Window {
             let view = graph::View {
                 bands: &bands,
                 active: ui.active.get(),
-                on: ui.master.is_active() && ui.device_on.is_active(),
+                on: ui.shared.config().enabled && ui.device_on.is_active(),
                 ink: (ink.red().into(), ink.green().into(), ink.blue().into()),
             };
             graph::draw(
@@ -429,21 +737,37 @@ impl Window {
         self.graph.add_controller(scroll);
     }
 
-    /// Re-reads the device list and the configuration.
-    pub fn refresh(self: &Rc<Self>) {
+    fn refresh(self: &Rc<Self>) {
         let previous = self.selected();
-        let entries = self.shared.entries();
+        let entries: Vec<(String, String)> = self
+            .shared
+            .entries()
+            .into_iter()
+            .filter(|e| self.shared.is_input(&e.0) == self.input)
+            .collect();
+        // Start on a device that has been set up.
+        let config = self.shared.config();
+        let selected = previous
+            .and_then(|p| entries.iter().position(|e| e.0 == p))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .position(|e| config.devices.contains_key(&e.0))
+            })
+            .unwrap_or(0);
         self.loading.set(true);
-        self.master.set_active(self.shared.config().enabled);
         let titles: Vec<&str> = entries.iter().map(|e| e.1.as_str()).collect();
         self.names
             .replace(entries.iter().map(|e| e.0.clone()).collect());
         self.device_row
             .set_model(Some(&gtk::StringList::new(&titles)));
-        if let Some(i) = previous.and_then(|p| entries.iter().position(|e| e.0 == p)) {
-            self.device_row.set_selected(i as u32);
-        }
+        self.device_row.set_selected(selected as u32);
         self.loading.set(false);
+        if entries.is_empty() {
+            self.stack.set_visible_child(&self.empty);
+        } else {
+            self.stack.set_visible_child(&self.root);
+        }
         self.show_profile();
     }
 
@@ -456,6 +780,15 @@ impl Window {
         self.device_on.set_active(saved.is_some_and(|p| p.enabled));
         let profile = saved.cloned().unwrap_or_default();
         self.preamp.set_value(profile.preamp);
+        for e in &self.effects {
+            // Switching one on opens it; keep that to the user's own clicks.
+            let open = e.row.is_expanded();
+            e.row.set_enable_expansion((e.on)(&profile));
+            e.row.set_expanded(open);
+            for (spin, param) in &e.params {
+                spin.set_value((param.get)(&profile));
+            }
+        }
         for r in self.band_rows.take() {
             self.values.remove(&r.row);
         }
