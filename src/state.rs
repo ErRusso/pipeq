@@ -1,0 +1,137 @@
+//! Configuration and device list shared by the window, tray and main loop.
+
+use crate::audio::{Audio, Device};
+use crate::config::{self, Config};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Instant, SystemTime};
+
+pub struct State {
+    config: RefCell<Config>,
+    devices: RefCell<Vec<Device>>,
+    pub audio: Audio,
+    /// An edit waiting to be applied and saved (spin buttons fire rapidly).
+    pending: Cell<Option<Instant>>,
+    seen: Cell<Option<SystemTime>>,
+}
+
+#[derive(Clone)]
+pub struct Shared(pub Rc<State>);
+
+fn modified() -> Option<SystemTime> {
+    std::fs::metadata(config::path())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+impl Shared {
+    pub fn new(config: Config) -> Self {
+        let audio = Audio::start(config.desired());
+        Shared(Rc::new(State {
+            config: RefCell::new(config),
+            devices: Default::default(),
+            audio,
+            pending: Cell::new(None),
+            seen: Cell::new(modified()),
+        }))
+    }
+
+    pub fn config(&self) -> Config {
+        self.0.config.borrow().clone()
+    }
+
+    pub fn edit(&self, change: impl FnOnce(&mut Config)) {
+        change(&mut self.0.config.borrow_mut());
+        self.0
+            .pending
+            .set(self.0.pending.get().or_else(|| Some(Instant::now())));
+    }
+
+    /// Applies and saves a settled edit.
+    pub fn flush(&self) {
+        if self.0.pending.take().is_none() {
+            return;
+        }
+        let config = self.config();
+        self.0.audio.set(config.desired());
+        if let Err(e) = config.save(&config::path()) {
+            eprintln!("pipeq: could not save the configuration: {e:#}");
+        }
+        self.0.seen.set(modified());
+    }
+
+    pub fn flush_if_settled(&self) {
+        if self
+            .0
+            .pending
+            .get()
+            .is_some_and(|t| t.elapsed().as_millis() >= 150)
+        {
+            self.flush();
+        }
+    }
+
+    /// Picks up changes made by the CLI or an editor. True if anything changed.
+    pub fn reload(&self) -> bool {
+        let now = modified();
+        if now == self.0.seen.get() || self.0.pending.get().is_some() {
+            return false;
+        }
+        self.0.seen.set(now);
+        match Config::load(&config::path()) {
+            Ok(new) if new != *self.0.config.borrow() => {
+                self.0.audio.set(new.desired());
+                self.0.config.replace(new);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!("pipeq: {e:#}");
+                false
+            }
+        }
+    }
+
+    pub fn poll_devices(&self) -> bool {
+        let Some(latest) = self.0.audio.devices.try_iter().last() else {
+            return false;
+        };
+        let changed = *self.0.devices.borrow() != latest;
+        self.0.devices.replace(latest);
+        changed
+    }
+
+    pub fn label(&self, name: &str) -> String {
+        let devices = self.0.devices.borrow();
+        match devices.iter().find(|d| d.name == name) {
+            Some(d) => d.description.clone(),
+            None => self
+                .0
+                .config
+                .borrow()
+                .devices
+                .get(name)
+                .map(|p| p.label.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// `(node.name, title)` for connected devices and saved unplugged ones.
+    pub fn entries(&self) -> Vec<(String, String)> {
+        let devices = self.0.devices.borrow();
+        let mut out: Vec<(String, String)> = devices
+            .iter()
+            .map(|d| {
+                let kind = if d.input { "Mic" } else { "Output" };
+                (d.name.clone(), format!("{kind}: {}", d.description))
+            })
+            .collect();
+        for (name, p) in &self.0.config.borrow().devices {
+            if !devices.iter().any(|d| &d.name == name) {
+                let label = if p.label.is_empty() { name } else { &p.label };
+                out.push((name.clone(), format!("{label} (not connected)")));
+            }
+        }
+        out
+    }
+}

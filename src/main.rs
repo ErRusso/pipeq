@@ -1,0 +1,226 @@
+mod audio;
+mod autostart;
+mod config;
+mod curve;
+mod graph;
+mod import;
+mod state;
+mod tray;
+mod ui;
+
+use adw::prelude::*;
+use anyhow::{Context, Result, bail};
+use config::Config;
+use gtk::{gio, glib};
+use ksni::blocking::TrayMethods;
+use state::Shared;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+use tray::{Tray, TrayEvent};
+
+const APP_ID: &str = "io.github.errusso.PipeQ";
+
+const HELP: &str = "PipeQ: per-device equalizer for PipeWire
+
+Usage: pipeq [COMMAND]
+  (none)                 run in the tray and apply the EQ
+  settings               open the settings window
+  devices                list hardware outputs and microphones
+  import <device> <file> load a ParametricEQ.txt into a device's profile
+  config-path            print the configuration file path";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => run(false),
+        ["settings"] => run(true),
+        ["devices"] => devices(),
+        ["import", device, file] => import_file(device, file),
+        ["config-path"] => {
+            println!("{}", config::path().display());
+            Ok(())
+        }
+        ["help" | "-h" | "--help"] => {
+            println!("{HELP}");
+            Ok(())
+        }
+        _ => bail!("unknown command\n\n{HELP}"),
+    }
+}
+
+/// Waits for the registry to go quiet.
+fn connected_devices() -> Vec<audio::Device> {
+    let audio = audio::Audio::start(Default::default());
+    let mut list = Vec::new();
+    while let Ok(latest) = audio.devices.recv_timeout(Duration::from_millis(500)) {
+        list = latest;
+    }
+    list
+}
+
+fn devices() -> Result<()> {
+    let config = Config::load(&config::path())?;
+    for d in connected_devices() {
+        let kind = if d.input { "mic   " } else { "output" };
+        let eq = match config.devices.get(&d.name) {
+            Some(p) if p.enabled && config.enabled => "EQ",
+            _ => "--",
+        };
+        println!("{kind} {eq}  {}\n          {}", d.description, d.name);
+    }
+    Ok(())
+}
+
+fn import_file(device: &str, file: &str) -> Result<()> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("could not read {file}"))?;
+    let path = config::path();
+    let mut config = Config::load(&path)?;
+    let found = connected_devices().into_iter().find(|d| d.name == device);
+    if found.is_none() && !config.devices.contains_key(device) {
+        bail!("unknown device {device}; see `pipeq devices`");
+    }
+    let profile = config.devices.entry(device.to_string()).or_default();
+    if let Some(d) = found {
+        profile.label = d.description;
+    }
+    profile.enabled = true;
+    import::apply(profile, &text)?;
+    config.save(&path)?;
+    println!(
+        "imported {} bands into {device}",
+        config.devices[device].bands.len()
+    );
+    Ok(())
+}
+
+struct Running {
+    shared: Shared,
+    window: Option<Rc<ui::Window>>,
+}
+
+fn run(settings: bool) -> Result<()> {
+    // A broken config must not be overwritten by an empty one.
+    let config = Config::load(&config::path())?;
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+
+    let signal = Arc::new(AtomicBool::new(false));
+    let flag = signal.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+
+    let running: Rc<RefCell<Option<Running>>> = Rc::default();
+    let initial = RefCell::new(Some(config));
+
+    let slot = running.clone();
+    // Runs in the first instance, also on behalf of later `pipeq settings`.
+    app.connect_command_line(move |app, line| {
+        let wants_settings = line.arguments().iter().any(|a| a == "settings");
+        if let Some(config) = initial.borrow_mut().take() {
+            start(app, config, &slot, signal.clone());
+        }
+        if wants_settings {
+            show_settings(app, &slot);
+        }
+        glib::ExitCode::SUCCESS
+    });
+
+    let argv: &[&str] = if settings {
+        &["pipeq", "settings"]
+    } else {
+        &["pipeq"]
+    };
+    let code = app.run_with_args(argv);
+    // Dropping the audio handle removes the EQ from every device.
+    running.borrow_mut().take();
+    if code != glib::ExitCode::SUCCESS {
+        bail!("PipeQ could not start");
+    }
+    Ok(())
+}
+
+fn show_settings(app: &adw::Application, slot: &Rc<RefCell<Option<Running>>>) {
+    let mut guard = slot.borrow_mut();
+    let Some(r) = guard.as_mut() else { return };
+    let shared = r.shared.clone();
+    let window = r
+        .window
+        .get_or_insert_with(|| ui::Window::new(app, shared))
+        .clone();
+    drop(guard);
+    window.refresh();
+    window.window.present();
+}
+
+fn start(
+    app: &adw::Application,
+    config: Config,
+    slot: &Rc<RefCell<Option<Running>>>,
+    signal: Arc<AtomicBool>,
+) {
+    std::mem::forget(app.hold());
+    let (tx, events) = mpsc::channel();
+    let tray = Tray {
+        enabled: config.enabled,
+        events: tx,
+    };
+    let tray = tray
+        .spawn()
+        .map_err(|e| eprintln!("pipeq: no tray icon: {e}"))
+        .ok();
+    let shared = Shared::new(config);
+    slot.replace(Some(Running {
+        shared: shared.clone(),
+        window: None,
+    }));
+
+    let app = app.clone();
+    let slot = slot.clone();
+    let mut shown = shared.config().enabled;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let mut quit = signal.load(Ordering::SeqCst);
+        let mut stale = false;
+        for event in events.try_iter() {
+            match event {
+                TrayEvent::Toggle => {
+                    shared.edit(|c| c.enabled = !c.enabled);
+                    shared.flush();
+                    stale = true;
+                }
+                TrayEvent::Settings => show_settings(&app, &slot),
+                TrayEvent::Quit => quit = true,
+            }
+        }
+        shared.flush_if_settled();
+        stale |= shared.reload();
+        stale |= shared.poll_devices();
+        if stale {
+            let window = slot.borrow().as_ref().and_then(|r| r.window.clone());
+            if let Some(w) = window {
+                w.refresh();
+            }
+        }
+        let enabled = shared.config().enabled;
+        if enabled != shown {
+            shown = enabled;
+            if let Some(t) = &tray {
+                t.update(|t| t.enabled = enabled);
+            }
+        }
+        if quit {
+            shared.flush();
+            app.quit();
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
