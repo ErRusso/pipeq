@@ -1,0 +1,44 @@
+# Maintainer: ErRusso <https://github.com/ErRusso>
+pkgname=pipeq
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Per-device equalizer and microphone effects for PipeWire, with a tray icon'
+arch=('x86_64' 'aarch64')
+url='https://github.com/ErRusso/pipeq'
+license=('MIT')
+depends=('pipewire' 'gtk4' 'libadwaita')
+makedepends=('cargo' 'clang' 'pkgconf')
+optdepends=('lsp-plugins-lv2: noise gate, compressor, de-esser and limiter'
+            'noise-suppression-for-voice: microphone noise removal')
+options=('!lto')
+# `make dist` in the repository puts the tarball next to this file.
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  make PREFIX=/usr
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --release --locked
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  make DESTDIR="$pkgdir" PREFIX=/usr install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
