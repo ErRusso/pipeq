@@ -62,6 +62,17 @@ sudo pacman -U packaging/arch/pipeq/pipeq-[0-9]*.pkg.tar.zst
 
 `packaging/arch/pipeq-git` builds the latest commit.
 
+### Flatpak
+
+```bash
+make flatpak      # needs flatpak-builder; see packaging/flatpak/README.md
+flatpak run io.github.errusso.PipeQ settings
+```
+
+The sandbox has its own config, cannot start at login yet, and still needs the
+microphone plugins installed on the host. `packaging/flatpak/README.md` lists
+the permissions and limits.
+
 ### From source
 
 Requirements: PipeWire with filter-graph support (tested on 1.6.12), GTK 4.10+,

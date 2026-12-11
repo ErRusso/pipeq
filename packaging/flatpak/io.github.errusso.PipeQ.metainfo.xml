@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.errusso.PipeQ</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>PipeQ</name>
+  <summary>Per-device equalizer for PipeWire</summary>
+  <description>
+    <p>PipeQ gives each headphone, speaker and microphone its own equalizer. The EQ runs inside the PipeWire hardware node itself. PipeQ does not add a sink or move streams, so your default device stays the real one.</p>
+    <ul>
+      <li>One profile per device, applied when the device appears.</li>
+      <li>A response graph you edit directly, with peak, shelf, low-pass and high-pass filters.</li>
+      <li>Import of ParametricEQ.txt files from AutoEq and EqualizerAPO.</li>
+      <li>Microphone effects: noise removal, gate, compressor, de-esser and limiter.</li>
+      <li>A tray icon for quick switches.</li>
+    </ul>
+    <p>Noise removal and the other microphone effects need the RNNoise LADSPA plugin and the LSP LV2 plugins installed on the host system, because the host PipeWire loads them. The Flatpak version cannot start itself at login.</p>
+  </description>
+  <launchable type="desktop-id">io.github.errusso.PipeQ.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The response graph with one numbered point per band</caption>
+      <image>https://raw.githubusercontent.com/ErRusso/pipeq/main/assets/response-graph.png</image>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/ErRusso/pipeq</url>
+  <url type="bugtracker">https://github.com/ErRusso/pipeq/issues</url>
+  <developer id="io.github.errusso">
+    <name>ErRusso</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+  </categories>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <provides>
+    <binary>pipeq</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-11"/>
+  </releases>
+</component>
