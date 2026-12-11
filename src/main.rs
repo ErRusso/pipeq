@@ -5,6 +5,7 @@ mod curve;
 mod effects;
 mod graph;
 mod import;
+mod spectrum;
 mod state;
 mod tray;
 mod ui;

@@ -33,6 +33,7 @@ hardware and other routing tools, such as
   [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
+- Optional live spectrum behind the response graph (see "Good to know").
 - libadwaita settings window with separate Output and Microphone tabs, a tray
   icon and a "Start at login" option.
 
@@ -120,6 +121,15 @@ The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser
 - Headphones and speakers sharing one jack are one device, so one profile.
 - A device's monitor (used by screen recorders) carries the audio before EQ.
 - The graph shows the bands only, without the preamp.
+- The "Live spectrum" switch draws the signal behind the graph. For an output
+  it is the sound **before the EQ**, because a sink's monitor is tapped ahead
+  of the filter graph. PipeQ adds the bands and the preamp to it and draws that
+  as a dashed line: an estimate of the sound after the EQ, not a measurement.
+  For a microphone it draws the device's own signal, which should include the
+  effects loaded into it; this is not yet checked on hardware. The switch is
+  off at each start. While it is on, PipeQ runs a read-only capture stream on
+  the device, which can wake a suspended output. With the switch off, or the
+  window closed or on another tab, no stream exists and no analysis runs.
 
 ## License
 
