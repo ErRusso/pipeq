@@ -1,6 +1,7 @@
 //! EQ profiles, one per device (`node.name`), stored as TOML.
 
 use crate::convolver::{self, Convolver};
+use crate::crossfeed::{self, Crossfeed};
 use crate::effects::{self, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins, Stage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -115,6 +116,8 @@ pub struct Profile {
     pub compressor: Option<Compressor>,
     pub deesser: Option<DeEsser>,
     pub limiter: Option<Limiter>,
+    /// Output effect. Stereo only, so it replaces the microphone effects.
+    pub crossfeed: Option<Crossfeed>,
 }
 
 impl Default for Profile {
@@ -132,6 +135,7 @@ impl Default for Profile {
             compressor: None,
             deesser: None,
             limiter: None,
+            crossfeed: None,
         }
     }
 }
@@ -157,6 +161,7 @@ impl Profile {
         self.compressor.iter_mut().for_each(Compressor::normalize);
         self.deesser.iter_mut().for_each(DeEsser::normalize);
         self.limiter.iter_mut().for_each(Limiter::normalize);
+        self.crossfeed.iter_mut().for_each(Crossfeed::normalize);
     }
 
     /// Replaces the sound with a "studio microphone" chain: rumble and mud cut,
@@ -213,7 +218,10 @@ impl Profile {
     pub fn graph(&self, plugins: Plugins) -> Graph {
         let mut p = self.clone();
         p.normalize();
-        let mut chain = Chain::new(p.preamp);
+        if let Some(cf) = p.crossfeed {
+            return p.stereo_graph(cf);
+        }
+        let mut chain = Chain::new(p.preamp, "");
         if let Some(d) = p.denoise.filter(|_| plugins.rnnoise) {
             chain.effect(effects::denoise_stage(d));
         }
@@ -234,10 +242,48 @@ impl Profile {
         }
         chain.finish()
     }
+
+    /// Crossfeed needs both channels in one graph: the preamp and bands run
+    /// once per channel (`pre_l`, `b0_r`, ...), then the channels are crossed.
+    fn stereo_graph(&self, cf: Crossfeed) -> Graph {
+        let sides = ["_l", "_r"].map(|suffix| {
+            let mut chain = Chain::new(self.preamp, suffix);
+            for (i, b) in self.bands.iter().enumerate() {
+                chain.band(i, b);
+            }
+            for (name, b) in self.tone() {
+                chain.node(&format!("{name}{suffix}"), &b);
+            }
+            chain
+        });
+        let port = |c: &Chain| format!("{}:{}", c.last.0, c.last.1);
+        let cross = crossfeed::nodes(cf, &port(&sides[0]), &port(&sides[1]));
+        let (mut nodes, mut links) = (String::new(), String::new());
+        let (mut shape, mut controls) = (Vec::new(), Vec::new());
+        for c in sides {
+            nodes.push_str(&c.nodes);
+            nodes.push(' ');
+            links.push_str(&c.links);
+            shape.extend(c.shape);
+            controls.extend(c.controls);
+        }
+        shape.extend(cross.shape.iter().map(|s| s.to_string()));
+        controls.extend(cross.controls);
+        Graph {
+            text: format!(
+                "{{ nodes = [ {nodes}{} ] links = [ {links}{}] inputs = [ \"pre_l:In\" \"pre_r:In\" ] outputs = [ \"{}\" \"{}\" ] }}",
+                cross.nodes, cross.links, cross.outputs[0], cross.outputs[1]
+            ),
+            shape,
+            controls,
+        }
+    }
 }
 
 /// A graph being built, one node after the other.
 struct Chain {
+    /// Appended to node names, to tell the two channels apart.
+    suffix: &'static str,
     nodes: String,
     links: String,
     /// The last node and the name of its output port.
@@ -247,15 +293,16 @@ struct Chain {
 }
 
 impl Chain {
-    fn new(preamp: f64) -> Self {
+    fn new(preamp: f64, suffix: &'static str) -> Self {
         Self {
+            suffix,
             nodes: format!(
-                "{{ type = builtin name = pre label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {preamp:.3} }} }}"
+                "{{ type = builtin name = pre{suffix} label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {preamp:.3} }} }}"
             ),
             links: String::new(),
-            last: ("pre".to_string(), "Out"),
+            last: (format!("pre{suffix}"), "Out"),
             shape: Vec::new(),
-            controls: vec![("pre:Gain".to_string(), preamp as f32)],
+            controls: vec![(format!("pre{suffix}:Gain"), preamp as f32)],
         }
     }
 
@@ -268,7 +315,7 @@ impl Chain {
     }
 
     fn band(&mut self, i: usize, b: &Band) {
-        self.node(&format!("b{i}"), b);
+        self.node(&format!("b{i}{}", self.suffix), b);
     }
 
     fn node(&mut self, name: &str, b: &Band) {
@@ -567,6 +614,94 @@ mod tests {
         assert!(!p.graph(Plugins::default()).text.contains("lv2"));
         p.gate = None;
         assert_ne!(p.graph(ALL).shape, g.shape);
+    }
+
+    #[test]
+    fn crossfeed_builds_a_stereo_graph() {
+        let mut p = Profile {
+            preamp: -2.0,
+            bands: vec![Band::default()],
+            ..Default::default()
+        };
+        let mono = p.graph(ALL);
+        assert!(!mono.text.contains("inputs"));
+        p.crossfeed = Some(Crossfeed::default());
+        let g = p.graph(ALL);
+        // The EQ runs per channel, then each side mixes in the other one.
+        assert!(g.text.contains("name = pre_l") && g.text.contains("name = b0_r"));
+        assert!(g.text.contains("inputs = [ \"pre_l:In\" \"pre_r:In\" ]"));
+        assert!(
+            g.text
+                .contains("outputs = [ \"cf_mix_l:Out\" \"cf_mix_r:Out\" ]")
+        );
+        assert!(
+            g.text
+                .contains("output = \"b0_r:Out\" input = \"cf_lp_l:In\"")
+        );
+        assert!(
+            g.text
+                .contains("output = \"cf_dl_l:Out\" input = \"cf_mix_l:In 2\"")
+        );
+        assert!(
+            g.text
+                .contains("output = \"b0_l:Out\" input = \"cf_mix_l:In 1\"")
+        );
+        // Every control names a node of the graph.
+        for (name, _) in &g.controls {
+            let node = name.split(':').next().unwrap();
+            assert!(g.text.contains(&format!("name = {node} ")), "{name}");
+        }
+        // Mic effects need mono plugins, so they are left out.
+        p.gate = Some(Gate::default());
+        assert!(!p.graph(ALL).text.contains("lv2"));
+    }
+
+    #[test]
+    fn crossfeed_reloads_only_when_toggled() {
+        let mut p = Profile::default();
+        let off = p.graph(ALL);
+        p.crossfeed = Some(Crossfeed::default());
+        let on = p.graph(ALL);
+        assert_ne!(on.shape, off.shape);
+        // Level and cutoff only retune controls.
+        p.crossfeed = Some(Crossfeed {
+            level: 9.0,
+            cutoff: 1200.0,
+        });
+        let tuned = p.graph(ALL);
+        assert_eq!(tuned.shape, on.shape);
+        let names: Vec<_> = tuned.controls.iter().map(|c| &c.0).collect();
+        assert_eq!(names, on.controls.iter().map(|c| &c.0).collect::<Vec<_>>());
+        assert!(tuned.controls.contains(&("cf_lp_r:Freq".into(), 1200.0)));
+        assert!(tuned.controls != on.controls);
+        // Direct and crossed gain stay below unity together.
+        let gain = |g: &Graph, n: &str| g.controls.iter().find(|c| c.0 == n).unwrap().1;
+        assert!(gain(&on, "cf_mix_l:Gain 1") + gain(&on, "cf_mix_l:Gain 2") <= 1.0001);
+        assert!(gain(&tuned, "cf_mix_l:Gain 2") < gain(&on, "cf_mix_l:Gain 2"));
+    }
+
+    #[test]
+    fn crossfeed_values_are_clamped_and_round_trip() {
+        let mut p = Profile {
+            crossfeed: Some(Crossfeed {
+                level: f64::NAN,
+                cutoff: 5.0,
+            }),
+            ..Default::default()
+        };
+        p.normalize();
+        assert_eq!(
+            p.crossfeed,
+            Some(Crossfeed {
+                level: 4.5,
+                cutoff: 300.0
+            })
+        );
+        let mut c = Config::default();
+        c.devices.insert("alsa_output.x".into(), p);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[devices.\"alsa_output.x\".crossfeed]"));
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
     }
 
     #[test]

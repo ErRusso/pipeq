@@ -5,6 +5,7 @@ mod autostart;
 mod config;
 mod convolver;
 mod convolver_ui;
+mod crossfeed;
 mod curve;
 mod effects;
 mod graph;

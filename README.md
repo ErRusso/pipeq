@@ -40,6 +40,9 @@ hardware and other routing tools, such as
   `pipeq autoeq`) and load its profile in one click.
 - Room correction and speaker simulation: convolve an output with an impulse
   response (WAV file), before the EQ bands.
+- Headphone crossfeed (Output tab): each ear also hears the other channel,
+  quieter, low-passed and slightly delayed, in the style of bs2b. It uses
+  PipeWire's own filter types, so it needs no plugin.
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
 - libadwaita settings window with separate Output and Microphone tabs, a tray
@@ -166,12 +169,24 @@ is not usable, the settings window says why and the convolver is left out, so
 the EQ still loads. Changing the file reloads the device's graph, which can
 click once; changing the gain does not.
 
+Crossfeed is an optional table too, for outputs:
+
+```toml
+[devices."alsa_output.pci-0000_00_1f.3.analog-stereo".crossfeed]
+level = 4.5         # dB below the direct sound, 1 to 15
+cutoff = 700.0      # Hz, 300 to 2000
+```
+
 ## Good to know
 
 - Impulse responses: a mono file is used as it is. PipeWire runs a device's
   graph once per channel, so every channel gets the same response. From a
   stereo (or larger) file only the first channel is read.
 - Long impulse responses cost CPU and add latency.
+- Crossfeed works on two-channel devices only. While it is on, the EQ and the
+  bass and loudness controls run once per channel, and the convolver and the
+  microphone effects are not applied. Switching it on or off
+  reloads the graph (a short gap in the sound); changing level or cutoff does not.
 
 - The studio preset's levels suit a mic peaking around -17 dB. For a quieter or
   louder one, adjust the gate and compressor thresholds.
