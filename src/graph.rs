@@ -2,6 +2,7 @@
 
 use crate::config::{Band, Kind};
 use crate::curve::response;
+use crate::spectrum::band_freq;
 use gtk::cairo::{Context, FontSlant, FontWeight};
 
 pub const MIN_FREQ: f64 = 20.0;
@@ -83,6 +84,79 @@ pub struct View<'a> {
     pub on: bool,
     /// Theme text colour, so light and dark both work.
     pub ink: (f64, f64, f64),
+    /// Live spectrum drawn behind the curves, when the analyzer is on.
+    pub spectrum: Option<Spectrum<'a>>,
+}
+
+pub struct Spectrum<'a> {
+    /// Band levels in dB below full scale, see `spectrum::band_freq`.
+    pub levels: &'a [f32],
+    /// What the levels are, drawn in the corner of the plot.
+    pub label: &'a str,
+    /// The preamp in dB, when the bands should be added to the levels to
+    /// estimate the sound after the EQ (only for signals tapped before it).
+    pub estimate: Option<f64>,
+}
+
+/// Levels from `SPECTRUM_TOP_DB` down to `SPECTRUM_TOP_DB - SPECTRUM_RANGE_DB`
+/// fill the plot height.
+const SPECTRUM_TOP_DB: f64 = -10.0;
+const SPECTRUM_RANGE_DB: f64 = 80.0;
+
+fn draw_spectrum(cr: &Context, area: Area, view: &View, spectrum: &Spectrum) {
+    let (ir, ig, ib) = view.ink;
+    let bottom = TOP + area.plot_height();
+    let y_of = |db: f64| {
+        let t = (db - SPECTRUM_TOP_DB + SPECTRUM_RANGE_DB) / SPECTRUM_RANGE_DB;
+        bottom - t.clamp(0.0, 1.2) * area.plot_height()
+    };
+    let points = |shift: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
+        spectrum
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| {
+                let f = band_freq(i);
+                (area.x(f), y_of(f64::from(l) + shift(f)))
+            })
+            .collect()
+    };
+    let trace = |pts: &[(f64, f64)]| {
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if i == 0 {
+                cr.move_to(x, y);
+            } else {
+                cr.line_to(x, y);
+            }
+        }
+    };
+    let pts = points(&|_| 0.0);
+    if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+        trace(&pts);
+        cr.line_to(last.0, bottom);
+        cr.line_to(first.0, bottom);
+        cr.close_path();
+        cr.set_source_rgba(ir, ig, ib, 0.12);
+        let _ = cr.fill();
+        trace(&pts);
+        cr.set_source_rgba(ir, ig, ib, 0.35);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    }
+    if let (Some(preamp), true) = (spectrum.estimate, view.on) {
+        let est = points(&|f| view.bands.iter().map(|b| response(b, f)).sum::<f64>() + preamp);
+        trace(&est);
+        let (r, g, b) = ACCENT;
+        cr.set_source_rgba(r, g, b, 0.8);
+        cr.set_line_width(1.2);
+        cr.set_dash(&[3.0, 3.0], 0.0);
+        let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
+    }
+    cr.set_source_rgba(ir, ig, ib, 0.6);
+    cr.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(10.5);
+    text(cr, LEFT + 8.0, TOP + 14.0, 0.0, spectrum.label);
 }
 
 fn text(cr: &Context, x: f64, y: f64, align: f64, label: &str) {
@@ -155,6 +229,10 @@ pub fn draw(cr: &Context, area: Area, view: &View) {
     let _ = cr.save();
     cr.rectangle(LEFT, TOP, area.plot_width(), area.plot_height());
     cr.clip();
+
+    if let Some(spectrum) = &view.spectrum {
+        draw_spectrum(cr, area, view, spectrum);
+    }
 
     // The band being edited, on its own.
     if let Some(band) = view.active.and_then(|i| view.bands.get(i)) {

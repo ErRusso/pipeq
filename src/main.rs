@@ -11,6 +11,7 @@ mod effects;
 mod graph;
 mod import;
 mod preset;
+mod spectrum;
 mod state;
 mod tray;
 mod ui;

@@ -8,10 +8,12 @@ use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
 use crate::graph::{self, Area};
 use crate::import;
 use crate::preset;
+use crate::spectrum::{FLOOR_DB, FPS};
 use crate::state::Shared;
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 pub struct Window {
     shared: Shared,
@@ -21,6 +23,7 @@ pub struct Window {
     pages: [Rc<Page>; 2],
     /// Set while the master switch is filled from the config.
     loading: Cell<bool>,
+    spectrum_running: Cell<bool>,
 }
 
 /// Everything about one kind of device.
@@ -42,6 +45,13 @@ struct Page {
     bass: gtk::Scale,
     loudness: gtk::Scale,
     graph: gtk::DrawingArea,
+    /// Live spectrum switch. Not saved: it starts off with each run.
+    spectrum_row: adw::SwitchRow,
+    /// Latest spectrum levels; empty when there is nothing to draw.
+    levels: RefCell<Vec<f32>>,
+    /// Device the analyzer is capturing for this page, if any.
+    tapped: RefCell<Option<String>>,
+    last_frame: Cell<Option<Instant>>,
     values: adw::ExpanderRow,
     band_rows: RefCell<Vec<BandRow>>,
     /// Microphone effects, or crossfeed for outputs.
@@ -242,6 +252,7 @@ impl Window {
             off,
             pages,
             loading: Cell::new(false),
+            spectrum_running: Cell::new(false),
         });
 
         let weak = Rc::downgrade(&ui);
@@ -265,8 +276,51 @@ impl Window {
             }
         });
 
+        for page in &ui.pages {
+            let (weak_a, weak_b) = (Rc::downgrade(&ui), Rc::downgrade(&ui));
+            let start = move || {
+                if let Some(ui) = weak_a.upgrade() {
+                    ui.start_spectrum();
+                }
+            };
+            page.spectrum_row.connect_active_notify({
+                let start = start.clone();
+                move |_| start()
+            });
+            // The window was shown again, or the tab was switched to.
+            page.graph.connect_map(move |_| {
+                if let Some(ui) = weak_b.upgrade() {
+                    ui.start_spectrum();
+                }
+            });
+        }
+
         ui.refresh();
         ui
+    }
+
+    /// Runs the spectrum timer. It lives only while a visible page has the
+    /// switch on; otherwise it stops the capture and ends itself.
+    fn start_spectrum(self: &Rc<Self>) {
+        if self.spectrum_running.replace(true) {
+            return;
+        }
+        let ui = self.clone();
+        gtk::glib::timeout_add_local(Duration::from_millis(1000 / u64::from(FPS)), move || {
+            let live = ui.pages.iter().position(|p| p.spectrum_wanted());
+            for (i, page) in ui.pages.iter().enumerate() {
+                if Some(i) == live {
+                    page.pump_spectrum();
+                } else {
+                    page.stop_spectrum();
+                }
+            }
+            if live.is_none() {
+                ui.spectrum_running.set(false);
+                return gtk::glib::ControlFlow::Break;
+            }
+            gtk::glib::ControlFlow::Continue
+        });
     }
 
     /// Re-reads the device list and the configuration.
@@ -450,6 +504,14 @@ impl Page {
         preamp.set_title("Preamp (dB)");
         preamp.set_subtitle("Lower it when boosting, to avoid clipping");
         preamp.set_digits(1);
+        let spectrum_row = adw::SwitchRow::builder()
+            .title("Live spectrum")
+            .subtitle(if input {
+                "Draws the microphone signal behind the graph"
+            } else {
+                "Draws the sound before the EQ behind the graph, with an estimate after it"
+            })
+            .build();
         let values = adw::ExpanderRow::builder()
             .title("Bands")
             .subtitle("Type · Hz · dB · Q")
@@ -476,6 +538,7 @@ impl Page {
             .selection_mode(gtk::SelectionMode::None)
             .css_classes(["boxed-list"])
             .build();
+        list.append(&spectrum_row);
         list.append(&preamp);
         list.append(&values);
         // AutoEq measures headphones, so importing is for outputs.
@@ -518,6 +581,10 @@ impl Page {
             bass,
             loudness,
             graph,
+            spectrum_row,
+            levels: Default::default(),
+            tapped: Default::default(),
+            last_frame: Cell::new(None),
             values,
             band_rows: Default::default(),
             effects,
@@ -851,6 +918,48 @@ impl Page {
         });
     }
 
+    /// The switch is on and the graph can be seen.
+    fn spectrum_wanted(&self) -> bool {
+        self.spectrum_row.is_active() && self.graph.is_mapped() && self.selected().is_some()
+    }
+
+    /// Points the capture at the selected device and takes in new frames.
+    fn pump_spectrum(&self) {
+        let audio = &self.shared.0.audio;
+        let device = self.selected();
+        if *self.tapped.borrow() != device {
+            audio.analyze(self.input, device.clone());
+            self.tapped.replace(device);
+            self.levels.borrow_mut().clear();
+            // Frames of the previous device may still be queued.
+            audio.spectrum.try_iter().for_each(drop);
+        }
+        if let Some(frame) = audio.spectrum.try_iter().last() {
+            self.levels.replace(frame.to_vec());
+            self.last_frame.set(Some(Instant::now()));
+        } else if self
+            .last_frame
+            .get()
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(300))
+        {
+            // No audio is playing: let the picture sink instead of freezing.
+            let mut levels = self.levels.borrow_mut();
+            levels
+                .iter_mut()
+                .for_each(|l| *l = (*l - 3.0).max(FLOOR_DB));
+        }
+        self.graph.queue_draw();
+    }
+
+    fn stop_spectrum(&self) {
+        if self.tapped.take().is_some() {
+            self.shared.0.audio.analyze(self.input, None);
+            self.levels.borrow_mut().clear();
+            self.last_frame.set(None);
+            self.graph.queue_draw();
+        }
+    }
+
     fn selected(&self) -> Option<String> {
         self.names
             .borrow()
@@ -941,7 +1050,18 @@ impl Page {
             let ink = widget.color();
             let bands = ui.bands();
             let tone = ui.tone();
+            let levels = ui.levels.borrow();
+            let spectrum = (!levels.is_empty()).then(|| graph::Spectrum {
+                levels: &levels,
+                label: if ui.input {
+                    "Spectrum of the microphone signal"
+                } else {
+                    "Spectrum before EQ"
+                },
+                estimate: (!ui.input).then(|| ui.preamp.value()),
+            });
             let view = graph::View {
+                spectrum,
                 bands: &bands,
                 tone: &tone,
                 active: ui.active.get(),

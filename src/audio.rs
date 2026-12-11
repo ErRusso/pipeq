@@ -3,9 +3,13 @@
 //! sinks, no moved streams, the default device is never touched.
 
 use crate::config::Graph;
+use crate::spectrum::{Analyzer, BANDS};
 use anyhow::{Result, anyhow};
 use pipewire as pw;
 use pw::spa::param::ParamType;
+use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
+use pw::spa::param::format::{MediaSubtype, MediaType};
+use pw::spa::param::format_utils;
 use pw::spa::pod::serialize::PodSerializer;
 use pw::spa::pod::{Object, Pod, Property, PropertyFlags, Value};
 use pw::spa::utils::SpaTypes;
@@ -28,8 +32,15 @@ pub struct Device {
 
 pub type Desired = BTreeMap<String, Option<Graph>>;
 
+/// The device whose signal the spectrum shows: `(is a microphone, node.name)`.
+pub type Tap = (bool, String);
+
 enum Cmd {
     Set(Desired),
+    /// Start, change or (with `None`) stop the spectrum capture. A stop only
+    /// counts when it comes from the kind of device now being captured, so
+    /// the two tabs cannot cancel each other.
+    Spectrum(bool, Option<String>),
     Quit,
 }
 
@@ -44,6 +55,115 @@ struct Node {
 struct State {
     nodes: HashMap<u32, Node>,
     desired: Desired,
+    tap: Option<Tap>,
+    capture: Option<Capture>,
+}
+
+type Frames = mpsc::Sender<[f32; BANDS]>;
+
+/// A read-only capture stream feeding the analyzer. It exists only while the
+/// spectrum is shown. The listener is declared first so it drops first.
+struct Capture {
+    _listener: pw::stream::StreamListener<CaptureData>,
+    _stream: pw::stream::StreamRc,
+}
+
+struct CaptureData {
+    analyzer: Analyzer,
+    channels: u32,
+    rate: u32,
+    frames: Frames,
+}
+
+/// Opens a capture on the device's own node (the monitor, for a sink). It
+/// never moves and never follows the default device.
+fn capture(core: &pw::core::CoreRc, tap: &Tap, frames: &Frames) -> Result<Capture> {
+    let (input, name) = tap;
+    let mut props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "DSP",
+        *pw::keys::NODE_DONT_RECONNECT => "true",
+        "target.object" => name.as_str(),
+    };
+    if !input {
+        props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+    }
+    let stream = pw::stream::StreamRc::new(core.clone(), "PipeQ spectrum", props)?;
+    let data = CaptureData {
+        analyzer: Analyzer::default(),
+        channels: 2,
+        rate: 48000,
+        frames: frames.clone(),
+    };
+    let listener = stream
+        .add_local_listener_with_user_data(data)
+        .param_changed(|_, data, id, param| {
+            let Some(param) = param else { return };
+            if id != ParamType::Format.as_raw() {
+                return;
+            }
+            match format_utils::parse_format(param) {
+                Ok((MediaType::Audio, MediaSubtype::Raw)) => {}
+                _ => return,
+            }
+            let mut info = AudioInfoRaw::default();
+            if info.parse(param).is_ok() {
+                data.channels = info.channels().max(1);
+                data.rate = info.rate().max(1);
+            }
+        })
+        .process(|stream, data| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(first) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let (offset, size) = (
+                first.chunk().offset() as usize,
+                first.chunk().size() as usize,
+            );
+            let Some(bytes) = first.data().and_then(|b| b.get(offset..offset + size)) else {
+                return;
+            };
+            let samples: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            if let Some(frame) = data
+                .analyzer
+                .push(&samples, data.channels as usize, data.rate)
+            {
+                let _ = data.frames.send(frame);
+            }
+        })
+        .register()?;
+
+    let mut format = AudioInfoRaw::new();
+    format.set_format(AudioFormat::F32LE);
+    let object = Object {
+        type_: SpaTypes::ObjectParamFormat.as_raw(),
+        id: ParamType::EnumFormat.as_raw(),
+        properties: format.into(),
+    };
+    let bytes = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
+        .map_err(|e| anyhow!("could not build the format: {e:?}"))?
+        .0
+        .into_inner();
+    let mut params = [Pod::from_bytes(&bytes).ok_or_else(|| anyhow!("invalid format"))?];
+    stream.connect(
+        pw::spa::utils::Direction::Input,
+        None,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
+    Ok(Capture {
+        _listener: listener,
+        _stream: stream,
+    })
 }
 
 impl State {
@@ -51,6 +171,19 @@ impl State {
         let mut list: Vec<Device> = self.nodes.values().map(|n| n.device.clone()).collect();
         list.sort_by(|a, b| (a.input, &a.description).cmp(&(b.input, &b.description)));
         let _ = tx.send(list);
+    }
+}
+
+impl State {
+    /// (Re)opens the capture for the current target, or closes it.
+    fn retap(&mut self, core: &pw::core::CoreRc, frames: &Frames) {
+        self.capture = None;
+        if let Some(tap) = &self.tap {
+            match capture(core, tap, frames) {
+                Ok(c) => self.capture = Some(c),
+                Err(e) => eprintln!("pipeq: spectrum: {e:#}"),
+            }
+        }
     }
 }
 
@@ -118,6 +251,8 @@ fn connection(
     rx: &mut Option<pw::channel::Receiver<Cmd>>,
     desired: &mut Desired,
     devices: &mpsc::Sender<Vec<Device>>,
+    tap: &mut Option<Tap>,
+    frames: &Frames,
 ) -> Result<bool> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -126,13 +261,16 @@ fn connection(
 
     let state = Rc::new(RefCell::new(State {
         desired: desired.clone(),
+        tap: tap.clone(),
         ..Default::default()
     }));
+    state.borrow_mut().retap(&core, frames);
     let quitting = Rc::new(std::cell::Cell::new(false));
 
     let (added, removed) = (state.clone(), state.clone());
     let (tx_add, tx_rem) = (devices.clone(), devices.clone());
     let reg = registry.clone();
+    let (core_add, frames_add) = (core.clone(), frames.clone());
     let _registry_listener = registry
         .add_listener_local()
         .global(move |global| {
@@ -164,7 +302,12 @@ fn connection(
                 applied: None,
             };
             sync(&mut node, &s.desired);
+            let wanted = s.tap.as_ref().is_some_and(|t| t.1 == node.device.name);
             s.nodes.insert(global.id, node);
+            // The device we were waiting to capture has appeared.
+            if wanted {
+                s.retap(&core_add, &frames_add);
+            }
             s.publish(&tx_add);
         })
         .global_remove(move |id| {
@@ -196,6 +339,7 @@ fn connection(
 
     let commands = state.clone();
     let core_sync = core.clone();
+    let (core_tap, frames_tap) = (core.clone(), frames.clone());
     let quit_flag = quitting.clone();
     let attached = rx
         .take()
@@ -204,13 +348,23 @@ fn connection(
             let mut s = commands.borrow_mut();
             match cmd {
                 Cmd::Set(new) => {
-                    let State { nodes, desired } = &mut *s;
+                    let State { nodes, desired, .. } = &mut *s;
                     *desired = new;
                     nodes.values_mut().for_each(|n| sync(n, desired));
                 }
+                Cmd::Spectrum(input, device) => {
+                    let new = device.map(|name| (input, name));
+                    let mine = s.tap.as_ref().is_some_and(|t| t.0 == input);
+                    if (new.is_some() || mine) && s.tap != new {
+                        s.tap = new;
+                        s.retap(&core_tap, &frames_tap);
+                    }
+                }
                 Cmd::Quit => {
                     s.desired.clear();
-                    let State { nodes, desired } = &mut *s;
+                    s.tap = None;
+                    s.capture = None;
+                    let State { nodes, desired, .. } = &mut *s;
                     nodes.values_mut().for_each(|n| sync(n, desired));
                     quit_flag.set(true);
                     if core_sync.sync(0).is_err() {
@@ -224,6 +378,7 @@ fn connection(
 
     *rx = Some(attached.deattach());
     *desired = state.borrow().desired.clone();
+    *tap = state.borrow().tap.clone();
     state.borrow_mut().nodes.clear();
     Ok(quitting.get())
 }
@@ -233,6 +388,8 @@ pub struct Audio {
     tx: pw::channel::Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
     pub devices: mpsc::Receiver<Vec<Device>>,
+    /// Smoothed band levels in dB, `spectrum::FPS` a second, while capturing.
+    pub spectrum: mpsc::Receiver<[f32; BANDS]>,
 }
 
 impl Audio {
@@ -240,11 +397,13 @@ impl Audio {
         pw::init();
         let (tx, rx) = pw::channel::channel();
         let (device_tx, devices) = mpsc::channel();
+        let (frame_tx, spectrum) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let mut rx = Some(rx);
             let mut desired = desired;
+            let mut tap = None;
             loop {
-                match connection(&mut rx, &mut desired, &device_tx) {
+                match connection(&mut rx, &mut desired, &device_tx, &mut tap, &frame_tx) {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(e) => eprintln!("pipeq: {e:#}"),
@@ -257,7 +416,14 @@ impl Audio {
             tx,
             thread: Some(thread),
             devices,
+            spectrum,
         }
+    }
+
+    /// Shows the signal of `device`, or with `None` stops the capture. `input`
+    /// says whether the caller means a microphone; see `Cmd::Spectrum`.
+    pub fn analyze(&self, input: bool, device: Option<String>) {
+        let _ = self.tx.send(Cmd::Spectrum(input, device));
     }
 
     pub fn set(&self, desired: Desired) {
