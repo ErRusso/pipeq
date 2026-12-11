@@ -60,6 +60,14 @@ pub fn response(band: &Band, freq: f64) -> f64 {
     10.0 * (power(b) / power(den)).max(1e-12).log10()
 }
 
+/// Total gain in dB of a profile's bands and tone filters at `freq`.
+#[cfg(test)]
+pub fn total(profile: &crate::config::Profile, freq: f64) -> f64 {
+    let bands = profile.bands.iter().map(|b| response(b, freq));
+    let tone = profile.tone().into_iter().map(|(_, b)| response(&b, freq));
+    bands.chain(tone).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +89,22 @@ mod tests {
         assert!((response(&band(Kind::HighShelf, -6.0), 20000.0) + 6.0).abs() < 0.1);
         assert!(response(&band(Kind::LowPass, 0.0), 10000.0) < -30.0);
         assert!(response(&band(Kind::HighPass, 0.0), 50.0) < -30.0);
+    }
+
+    #[test]
+    fn tone_filters_show_in_the_total() {
+        use crate::config::Profile;
+        let mut p = Profile::default();
+        assert!(total(&p, 30.0).abs() < 1e-9);
+        p.bass_boost = Some(6.0);
+        assert!((total(&p, 20.0) - 6.0).abs() < 0.3);
+        assert!(total(&p, 5000.0).abs() < 0.3);
+        p.bass_boost = None;
+        p.loudness = Some(100.0);
+        assert!(total(&p, 20.0) > 7.0);
+        assert!(total(&p, 20000.0) > 4.0);
+        assert!(total(&p, 1000.0).abs() < 1.0);
+        p.bands = vec![band(Kind::Peak, 3.0)];
+        assert!((total(&p, 1000.0) - 3.0).abs() < 1.0);
     }
 }

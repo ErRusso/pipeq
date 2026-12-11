@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MAX_BANDS: usize = 32;
+pub const MAX_BASS_BOOST: f64 = 12.0;
 
 /// A loadable filter graph, with what is needed to retune it in place.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +103,9 @@ pub struct Profile {
     pub enabled: bool,
     pub preamp: f64,
     pub bands: Vec<Band>,
+    /// Bass boost in dB and loudness strength in % (outputs); off when absent or 0.
+    pub bass_boost: Option<f64>,
+    pub loudness: Option<f64>,
     /// Effects, off when absent.
     pub denoise: Option<Denoise>,
     pub gate: Option<Gate>,
@@ -117,6 +121,8 @@ impl Default for Profile {
             enabled: true,
             preamp: 0.0,
             bands: Vec::new(),
+            bass_boost: None,
+            loudness: None,
             denoise: None,
             gate: None,
             compressor: None,
@@ -130,6 +136,14 @@ impl Profile {
     pub fn normalize(&mut self) {
         self.preamp = finite(self.preamp, 0.0).clamp(-24.0, 20.0);
         self.bands.truncate(MAX_BANDS);
+        for (v, max) in [
+            (&mut self.bass_boost, MAX_BASS_BOOST),
+            (&mut self.loudness, 100.0),
+        ] {
+            *v = v
+                .map(|x| finite(x, 0.0).clamp(0.0, max))
+                .filter(|x| *x > 0.0);
+        }
         for b in &mut self.bands {
             *b = b.clamped();
         }
@@ -165,6 +179,29 @@ impl Profile {
         self.limiter = Some(Limiter::default());
     }
 
+    /// The extra filters of bass boost and loudness, as named graph nodes.
+    /// They are separate from the bands, so they never use up a band slot.
+    /// The response graph draws the same filters, so it matches what is heard.
+    pub fn tone(&self) -> Vec<(&'static str, Band)> {
+        let shelf = |kind, freq, gain| Band {
+            kind,
+            freq,
+            gain,
+            q: 0.7,
+        };
+        let mut nodes = Vec::new();
+        if let Some(db) = self.bass_boost.filter(|d| *d > 0.0) {
+            nodes.push(("bass", shelf(Kind::LowShelf, 80.0, db)));
+        }
+        if let Some(s) = self.loudness.filter(|s| *s > 0.0) {
+            // Equal-loudness style: the ear loses bass and treble at low volume.
+            let s = s / 100.0;
+            nodes.push(("loud_lo", shelf(Kind::LowShelf, 100.0, 8.0 * s)));
+            nodes.push(("loud_hi", shelf(Kind::HighShelf, 8000.0, 5.0 * s)));
+        }
+        nodes
+    }
+
     /// The `filter.graph` description PipeWire loads into the device node:
     /// a preamp (a high shelf at 0 Hz is a flat gain), noise removal, the bands,
     /// then the other effects. `plugins` says which of those can be loaded.
@@ -177,6 +214,9 @@ impl Profile {
         }
         for (i, b) in p.bands.iter().enumerate() {
             chain.band(i, b);
+        }
+        for (name, b) in p.tone() {
+            chain.node(name, &b);
         }
         if plugins.lsp {
             for s in effects::stages(p.gate, p.compressor, p.deesser, p.limiter) {
@@ -219,7 +259,10 @@ impl Chain {
     }
 
     fn band(&mut self, i: usize, b: &Band) {
-        let name = format!("b{i}");
+        self.node(&format!("b{i}"), b);
+    }
+
+    fn node(&mut self, name: &str, b: &Band) {
         self.nodes.push_str(&format!(
             " {{ type = builtin name = {name} label = {} control = {{ Freq = {:.3} Q = {:.3} Gain = {:.3} }} }}",
             b.kind.builtin(),
@@ -227,7 +270,7 @@ impl Chain {
             b.q,
             b.gain
         ));
-        self.link(&name, "In", "Out");
+        self.link(name, "In", "Out");
         self.shape.push(b.kind.builtin());
         for (control, value) in [("Freq", b.freq), ("Q", b.q), ("Gain", b.gain)] {
             self.controls
@@ -362,6 +405,46 @@ mod tests {
         assert!(p.graph(ALL).controls.contains(&("b0:Gain".into(), 3.0)));
         p.bands[0].kind = Kind::LowShelf;
         assert_ne!(p.graph(ALL).shape, before.shape);
+    }
+
+    #[test]
+    fn tone_nodes_are_separate_from_the_bands() {
+        let mut p = Profile {
+            bands: vec![Band::default()],
+            ..Default::default()
+        };
+        let flat = p.graph(ALL);
+        p.bass_boost = Some(6.0);
+        p.loudness = Some(50.0);
+        let g = p.graph(ALL);
+        assert!(g.text.contains("name = bass label = bq_lowshelf"));
+        assert!(g.text.contains("name = loud_lo label = bq_lowshelf"));
+        assert!(g.text.contains("name = loud_hi label = bq_highshelf"));
+        assert!(g.text.contains("output = \"b0:Out\" input = \"bass:In\""));
+        assert!(
+            g.text
+                .contains("output = \"bass:Out\" input = \"loud_lo:In\"")
+        );
+        assert!(g.controls.contains(&("bass:Gain".into(), 6.0)));
+        assert!(g.controls.contains(&("loud_lo:Gain".into(), 4.0)));
+        assert!(g.controls.contains(&("loud_hi:Gain".into(), 2.5)));
+        assert!(g.shape != flat.shape);
+        // Moving a slider only changes controls.
+        p.bass_boost = Some(9.0);
+        p.loudness = Some(80.0);
+        let moved = p.graph(ALL);
+        assert_eq!(moved.shape, g.shape);
+        assert!(moved.controls.contains(&("bass:Gain".into(), 9.0)));
+        // Zero is off, and bands are untouched.
+        p.bass_boost = Some(0.0);
+        p.loudness = None;
+        p.normalize();
+        assert_eq!(p.graph(ALL).shape, flat.shape);
+        p.bands = vec![Band::default(); MAX_BANDS];
+        p.bass_boost = Some(99.0);
+        p.normalize();
+        assert_eq!((p.bands.len(), p.bass_boost), (MAX_BANDS, Some(12.0)));
+        assert_eq!(p.graph(ALL).text.matches("name = b").count(), MAX_BANDS + 1);
     }
 
     #[test]

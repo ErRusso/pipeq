@@ -32,6 +32,9 @@ struct Page {
     device_row: adw::ComboRow,
     device_on: adw::SwitchRow,
     preamp: adw::SpinRow,
+    /// Bass boost and loudness; outputs only.
+    bass: gtk::Scale,
+    loudness: gtk::Scale,
     graph: gtk::DrawingArea,
     values: adw::ExpanderRow,
     band_rows: RefCell<Vec<BandRow>>,
@@ -284,6 +287,41 @@ impl Page {
         device.add(&device_on);
         root.add(&device);
 
+        let slider = |title: &str, subtitle: &str, max: f64, step: f64| {
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, max, step);
+            scale.set_width_request(220);
+            scale.set_valign(gtk::Align::Center);
+            scale.set_draw_value(true);
+            scale.set_value_pos(gtk::PositionType::Right);
+            scale.update_property(&[gtk::accessible::Property::Label(title)]);
+            let row = adw::ActionRow::builder()
+                .title(title)
+                .subtitle(subtitle)
+                .build();
+            row.add_suffix(&scale);
+            (row, scale)
+        };
+        let (bass_row, bass) = slider(
+            "Bass boost (dB)",
+            "Low shelf at 80 Hz",
+            crate::config::MAX_BASS_BOOST,
+            0.5,
+        );
+        bass.set_format_value_func(|_, v| format!("{v:.1}"));
+        let (loudness_row, loudness) = slider(
+            "Loudness (%)",
+            "More bass and treble, for quiet listening",
+            100.0,
+            1.0,
+        );
+        loudness.set_format_value_func(|_, v| format!("{v:.0}"));
+        if !input {
+            let sound = adw::PreferencesGroup::builder().title("Sound").build();
+            sound.add(&bass_row);
+            sound.add(&loudness_row);
+            root.add(&sound);
+        }
+
         let effects = if input { effects_list() } else { Vec::new() };
         let studio_button = gtk::Button::builder()
             .label("Apply")
@@ -409,6 +447,8 @@ impl Page {
             device_row,
             device_on,
             preamp,
+            bass,
+            loudness,
             graph,
             values,
             band_rows: Default::default(),
@@ -434,6 +474,16 @@ impl Page {
         ui.preamp.connect_value_notify(move |row| {
             let Some(ui) = weak.upgrade() else { return };
             ui.edit_profile(|p| p.preamp = row.value());
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.bass.connect_value_changed(move |s| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.edit_profile(|p| p.bass_boost = Some(s.value()));
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.loudness.connect_value_changed(move |s| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.edit_profile(|p| p.loudness = Some(s.value()));
         });
         let weak = Rc::downgrade(&ui);
         studio_button.connect_clicked(move |_| {
@@ -568,6 +618,16 @@ impl Page {
             .unwrap_or_default()
     }
 
+    fn tone(&self) -> Vec<Band> {
+        let config = self.shared.config();
+        self.selected()
+            .and_then(|n| config.devices.get(&n).map(|p| p.tone()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, b)| b)
+            .collect()
+    }
+
     fn area(&self) -> Area {
         Area {
             width: self.graph.width().into(),
@@ -612,8 +672,10 @@ impl Page {
             let Some(ui) = weak.upgrade() else { return };
             let ink = widget.color();
             let bands = ui.bands();
+            let tone = ui.tone();
             let view = graph::View {
                 bands: &bands,
+                tone: &tone,
                 active: ui.active.get(),
                 on: ui.shared.config().enabled && ui.device_on.is_active(),
                 ink: (ink.red().into(), ink.green().into(), ink.blue().into()),
@@ -780,6 +842,8 @@ impl Page {
         self.device_on.set_active(saved.is_some_and(|p| p.enabled));
         let profile = saved.cloned().unwrap_or_default();
         self.preamp.set_value(profile.preamp);
+        self.bass.set_value(profile.bass_boost.unwrap_or(0.0));
+        self.loudness.set_value(profile.loudness.unwrap_or(0.0));
         for e in &self.effects {
             // Switching one on opens it; keep that to the user's own clicks.
             let open = e.row.is_expanded();
