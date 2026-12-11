@@ -25,4 +25,15 @@ dist:
 package: dist
 	cd packaging/arch/pipeq && makepkg -f
 
-.PHONY: all install uninstall dist package
+# Flatpak: needs flatpak-builder and the runtime (see packaging/flatpak/README.md).
+FLATPAK_DIR := packaging/flatpak
+
+flatpak-sources:
+	python3 $(FLATPAK_DIR)/generate-cargo-sources.py
+
+flatpak: flatpak-sources
+	cd $(FLATPAK_DIR) && flatpak-builder --user --install --force-clean \
+		--state-dir=.flatpak-builder --disable-rofiles-fuse \
+		flatpak-build io.github.errusso.PipeQ.yml
+
+.PHONY: all install uninstall dist package flatpak flatpak-sources

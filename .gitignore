@@ -1,4 +1,6 @@
 /target
+/packaging/flatpak/.flatpak-builder/
+/packaging/flatpak/flatpak-build/
 /packaging/arch/*/pkg/
 /packaging/arch/*/src/
 /packaging/arch/*/*.tar.gz
