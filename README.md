@@ -26,6 +26,9 @@ hardware and other routing tools, such as
   on it for width, double-click to add a band, right-click to remove it.
 - Peak, low shelf, high shelf, low pass and high pass filters, up to 32 bands,
   with a preamp.
+- Output sliders for bass boost (a low shelf at 80 Hz, up to 12 dB) and loudness
+  (a gentle low and high shelf, for quiet listening). They are extra filters, so
+  they use no band slots, and the graph shows them.
 - Microphone effects: noise removal, noise gate, compressor, de-esser and
   limiter, and a one-click "Studio sound" preset. Noise removal needs
   [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
@@ -98,6 +101,15 @@ gain = 4.0
 q = 1.0
 ```
 
+Bass boost and loudness are optional numbers in a device's profile (`bass_boost`
+in dB, 0 to 12; `loudness` in %, 0 to 100); leave them out or set 0 for off:
+
+```toml
+[devices."alsa_output.pci-0000_00_1f.3.analog-stereo"]
+bass_boost = 4.0
+loudness = 30.0
+```
+
 Microphone effects are optional tables in a device's profile; leave one out to
 switch it off:
 
@@ -119,7 +131,7 @@ The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser
   the EQ stays until PipeWire restarts or PipeQ runs again.
 - Headphones and speakers sharing one jack are one device, so one profile.
 - A device's monitor (used by screen recorders) carries the audio before EQ.
-- The graph shows the bands only, without the preamp.
+- The graph shows the bands, bass boost and loudness, without the preamp.
 
 ## License
 

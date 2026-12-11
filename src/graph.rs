@@ -75,6 +75,8 @@ pub fn has_gain(kind: Kind) -> bool {
 
 pub struct View<'a> {
     pub bands: &'a [Band],
+    /// Bass boost and loudness filters: drawn in the total, with no handle.
+    pub tone: &'a [Band],
     /// Highlighted band (hovered or dragged).
     pub active: Option<usize>,
     /// The profile is applied; drawn grey otherwise.
@@ -164,7 +166,13 @@ pub fn draw(cr: &Context, area: Area, view: &View) {
     }
 
     // All bands together, shaded towards 0 dB.
-    let total = |f: f64| view.bands.iter().map(|b| response(b, f)).sum::<f64>();
+    let total = |f: f64| {
+        view.bands
+            .iter()
+            .chain(view.tone)
+            .map(|b| response(b, f))
+            .sum::<f64>()
+    };
     trace(cr, area, total);
     cr.line_to(area.width - RIGHT, area.y(0.0));
     cr.line_to(LEFT, area.y(0.0));
