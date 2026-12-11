@@ -5,6 +5,7 @@ mod curve;
 mod effects;
 mod graph;
 mod import;
+mod preset;
 mod state;
 mod tray;
 mod ui;
@@ -33,6 +34,11 @@ Usage: pipeq [COMMAND]
   devices                list hardware outputs and microphones
   import <device> <file> load a ParametricEQ.txt into a device's profile
   studio <mic>           make a microphone sound like a studio mic
+  preset save <device> <name>   save a device's sound as a preset
+  preset load <name> <device>   put a preset on a device
+  preset list | delete <name>   list or delete presets
+  preset export <name> <file>   write a preset to share
+  preset import <file> [name]   store a shared preset file
   config-path            print the configuration file path";
 
 fn main() -> Result<()> {
@@ -48,6 +54,7 @@ fn main() -> Result<()> {
         ["devices"] => devices(),
         ["import", device, file] => import_file(device, file),
         ["studio", device] => studio(device),
+        ["preset", rest @ ..] => preset_command(rest),
         ["config-path"] => {
             println!("{}", config::path().display());
             Ok(())
@@ -106,6 +113,43 @@ fn studio(device: &str) -> Result<()> {
     }
     if !plugins.lsp {
         println!("install lsp-plugins-lv2 for the gate, compressor, de-esser and limiter");
+    }
+    Ok(())
+}
+
+fn preset_command(args: &[&str]) -> Result<()> {
+    match args {
+        ["save", device, name] => {
+            let config = Config::load(&config::path())?;
+            let profile = config
+                .devices
+                .get(*device)
+                .with_context(|| format!("{device} has no profile; see `pipeq devices`"))?;
+            let saved = preset::save(name, profile)?;
+            println!("saved preset {saved}");
+        }
+        ["load", name, device] => {
+            let loaded = preset::load(name)?;
+            edit_device(device, |p| {
+                preset::apply(&loaded, p);
+                Ok(())
+            })?;
+            println!("loaded preset {name} into {device}");
+        }
+        ["list"] => preset::list().iter().for_each(|n| println!("{n}")),
+        ["delete", name] => {
+            preset::delete(name)?;
+            println!("deleted preset {name}");
+        }
+        ["export", name, file] => {
+            preset::export(name, std::path::Path::new(file))?;
+            println!("exported preset {name} to {file}");
+        }
+        ["import", file] | ["import", file, _] => {
+            let saved = preset::import(std::path::Path::new(file), args.get(2).copied())?;
+            println!("imported preset {saved}");
+        }
+        _ => bail!("unknown preset command\n\n{HELP}"),
     }
     Ok(())
 }

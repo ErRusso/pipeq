@@ -34,6 +34,8 @@ hardware and other routing tools, such as
   [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
   (Arch: `noise-suppression-for-voice`), the others the
   [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
+- Named presets: save a device's bands, preamp and effects under a name, load
+  them onto any device, delete them, or share them as a TOML file.
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
 - libadwaita settings window with separate Output and Microphone tabs, a tray
@@ -78,7 +80,20 @@ pipeq settings                          # open the window
 pipeq devices                           # list devices; "EQ" marks equalized ones
 pipeq import <device> ParametricEQ.txt  # load a profile into a device
 pipeq studio <mic>                      # studio sound on a microphone
+pipeq preset save <device> <name>       # save a device's sound as a preset
+pipeq preset load <name> <device>       # put a preset on a device
+pipeq preset list                       # list presets
+pipeq preset delete <name>
+pipeq preset export <name> <file>       # write a preset file to share
+pipeq preset import <file> [name]       # store a shared preset file
 ```
+
+Presets are TOML files in `~/.config/pipeq/presets/`, with the same keys as a
+device profile (`preamp`, `[[bands]]`, effect tables) but no label or switch.
+Names keep letters, digits, spaces, `-` and `_`; other characters become `_`.
+In the settings window, the **Presets** row of each tab does the same: click a
+name to load it (with an Undo), or save, export, delete and import files.
+Loading a preset switches the device on and replaces its whole sound.
 
 For measured headphone profiles, find your model in
 [AutoEq's results](https://github.com/jaakkopasanen/AutoEq/tree/master/results),
