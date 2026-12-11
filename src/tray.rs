@@ -5,16 +5,44 @@ use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{Icon, MenuItem, ToolTip};
 use std::sync::mpsc::Sender;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum TrayEvent {
     Toggle,
+    /// Turn the EQ of one device (by `node.name`) on or off.
+    Device(String),
     Settings,
+    OpenConfig,
+    Autostart,
     Quit,
+}
+
+/// A device as the menu shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayDevice {
+    pub name: String,
+    pub title: String,
+    pub input: bool,
+    pub on: bool,
 }
 
 pub struct Tray {
     pub enabled: bool,
+    pub devices: Vec<TrayDevice>,
+    pub autostart: bool,
     pub events: Sender<TrayEvent>,
+}
+
+fn send(t: &Tray, event: TrayEvent) {
+    let _ = t.events.send(event);
+}
+
+fn heading(label: &str) -> MenuItem<Tray> {
+    StandardItem {
+        label: label.into(),
+        enabled: false,
+        ..Default::default()
+    }
+    .into()
 }
 
 impl ksni::Tray for Tray {
@@ -38,43 +66,111 @@ impl ksni::Tray for Tray {
     }
     fn tool_tip(&self) -> ToolTip {
         let state = if self.enabled { "on" } else { "off" };
+        let active = self.devices.iter().filter(|d| d.on).count();
+        let description = match (self.enabled, active) {
+            (false, _) => "Equalizer off".to_string(),
+            (true, 0) => "No device has an EQ".to_string(),
+            (true, 1) => "1 device equalized".to_string(),
+            (true, n) => format!("{n} devices equalized"),
+        };
         ToolTip {
             title: format!("PipeQ: {state}"),
+            description,
             ..Default::default()
         }
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         let _ = self.events.send(TrayEvent::Settings);
     }
+    // Middle click flips the master switch.
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        send(self, TrayEvent::Toggle);
+    }
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let status = if self.enabled {
+            "PipeQ is on"
+        } else {
+            "PipeQ is off"
+        };
+        let mut menu = vec![
+            heading(status),
             CheckmarkItem {
-                label: "Enabled".into(),
+                label: "Equalizer enabled".into(),
                 checked: self.enabled,
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.events.send(TrayEvent::Toggle);
-                }),
+                activate: Box::new(|t: &mut Self| send(t, TrayEvent::Toggle)),
                 ..Default::default()
             }
             .into(),
+        ];
+        for (title, input) in [("Outputs", false), ("Microphones", true)] {
+            let group: Vec<&TrayDevice> =
+                self.devices.iter().filter(|d| d.input == input).collect();
+            if group.is_empty() {
+                continue;
+            }
+            menu.push(MenuItem::Separator);
+            menu.push(heading(title));
+            for d in group {
+                let name = d.name.clone();
+                menu.push(
+                    CheckmarkItem {
+                        label: d.title.clone(),
+                        checked: d.on,
+                        enabled: self.enabled,
+                        icon_name: if input {
+                            "audio-input-microphone-symbolic"
+                        } else {
+                            "audio-headphones-symbolic"
+                        }
+                        .into(),
+                        activate: Box::new(move |t: &mut Self| {
+                            send(t, TrayEvent::Device(name.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+        menu.push(MenuItem::Separator);
+        menu.push(
             StandardItem {
                 label: "Open settings…".into(),
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.events.send(TrayEvent::Settings);
-                }),
+                icon_name: "preferences-system-symbolic".into(),
+                activate: Box::new(|t: &mut Self| send(t, TrayEvent::Settings)),
                 ..Default::default()
             }
             .into(),
-            MenuItem::Separator,
+        );
+        menu.push(
+            StandardItem {
+                label: "Open config folder".into(),
+                icon_name: "folder-symbolic".into(),
+                activate: Box::new(|t: &mut Self| send(t, TrayEvent::OpenConfig)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        menu.push(
+            CheckmarkItem {
+                label: "Start at login".into(),
+                checked: self.autostart,
+                activate: Box::new(|t: &mut Self| send(t, TrayEvent::Autostart)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        menu.push(MenuItem::Separator);
+        menu.push(
             StandardItem {
                 label: "Quit".into(),
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.events.send(TrayEvent::Quit);
-                }),
+                icon_name: "application-exit-symbolic".into(),
+                activate: Box::new(|t: &mut Self| send(t, TrayEvent::Quit)),
                 ..Default::default()
             }
             .into(),
-        ]
+        );
+        menu
     }
 }
 

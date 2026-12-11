@@ -197,6 +197,8 @@ fn start(
     let (tx, events) = mpsc::channel();
     let tray = Tray {
         enabled: config.enabled,
+        devices: Vec::new(),
+        autostart: autostart::enabled(),
         events: tx,
     };
     let tray = tray
@@ -212,6 +214,8 @@ fn start(
     let app = app.clone();
     let slot = slot.clone();
     let mut shown = shared.config().enabled;
+    let mut menu_devices: Vec<tray::TrayDevice> = Vec::new();
+    let mut menu_autostart = autostart::enabled();
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let mut quit = signal.load(Ordering::SeqCst);
         let mut stale = false;
@@ -222,7 +226,30 @@ fn start(
                     shared.flush();
                     stale = true;
                 }
+                TrayEvent::Device(name) => {
+                    let label = shared.label(&name);
+                    shared.edit(|c| {
+                        let p = c.devices.entry(name).or_default();
+                        p.enabled = !p.enabled;
+                        if p.label.is_empty() {
+                            p.label = label;
+                        }
+                    });
+                    shared.flush();
+                    stale = true;
+                }
                 TrayEvent::Settings => show_settings(&app, &slot),
+                TrayEvent::OpenConfig => {
+                    let dir = config::path().parent().map(|p| p.to_path_buf());
+                    if let Some(dir) = dir {
+                        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                    }
+                }
+                TrayEvent::Autostart => {
+                    if let Err(e) = autostart::set(!autostart::enabled()) {
+                        eprintln!("pipeq: autostart: {e:#}");
+                    }
+                }
                 TrayEvent::Quit => quit = true,
             }
         }
@@ -236,11 +263,20 @@ fn start(
             }
         }
         let enabled = shared.config().enabled;
-        if enabled != shown {
+        let devices = shared.tray_devices();
+        let at_login = autostart::enabled();
+        if enabled != shown || devices != menu_devices || at_login != menu_autostart {
             shown = enabled;
+            menu_autostart = at_login;
             if let Some(t) = &tray {
-                t.update(|t| t.enabled = enabled);
+                let devices = devices.clone();
+                t.update(move |t| {
+                    t.enabled = enabled;
+                    t.devices = devices;
+                    t.autostart = at_login;
+                });
             }
+            menu_devices = devices;
         }
         if quit {
             shared.flush();

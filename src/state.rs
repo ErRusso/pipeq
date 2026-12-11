@@ -2,6 +2,7 @@
 
 use crate::audio::{Audio, Device};
 use crate::config::{self, Config};
+use crate::tray::TrayDevice;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime};
@@ -108,6 +109,23 @@ impl Shared {
             Some(d) => d.input,
             None => name.starts_with("alsa_input.") || name.starts_with("bluez_input."),
         }
+    }
+
+    /// Devices for the tray menu, with whether each has an EQ on.
+    pub fn tray_devices(&self) -> Vec<TrayDevice> {
+        let config = self.0.config.borrow();
+        let on = |name: &str| config.devices.get(name).is_some_and(|p| p.enabled);
+        self.0
+            .devices
+            .borrow()
+            .iter()
+            .map(|d| TrayDevice {
+                name: d.name.clone(),
+                title: d.description.clone(),
+                input: d.input,
+                on: on(&d.name),
+            })
+            .collect()
     }
 
     pub fn label(&self, name: &str) -> String {
