@@ -5,6 +5,7 @@ use crate::config::{Band, Kind, MAX_BANDS, Profile};
 use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
 use crate::graph::{self, Area};
 use crate::import;
+use crate::preset;
 use crate::state::Shared;
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -31,6 +32,9 @@ struct Page {
     stack: gtk::Stack,
     device_row: adw::ComboRow,
     device_on: adw::SwitchRow,
+    /// Saved presets, rebuilt whenever the popover opens.
+    preset_list: gtk::Box,
+    preset_name: gtk::Entry,
     preamp: adw::SpinRow,
     graph: gtk::DrawingArea,
     values: adw::ExpanderRow,
@@ -282,6 +286,33 @@ impl Page {
         device_row.set_use_subtitle(true);
         device.add(&device_row);
         device.add(&device_on);
+        let preset_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let preset_name = gtk::Entry::builder()
+            .placeholder_text("Name for the current sound")
+            .hexpand(true)
+            .build();
+        let preset_save = gtk::Button::with_label("Save");
+        let preset_import = gtk::Button::with_label("Import file…");
+        let save_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        save_box.append(&preset_name);
+        save_box.append(&preset_save);
+        let popover_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        popover_box.set_width_request(320);
+        popover_box.append(&preset_list);
+        popover_box.append(&save_box);
+        popover_box.append(&preset_import);
+        let preset_popover = gtk::Popover::builder().child(&popover_box).build();
+        let preset_menu = gtk::MenuButton::builder()
+            .label("Presets")
+            .popover(&preset_popover)
+            .valign(gtk::Align::Center)
+            .build();
+        let preset_row = adw::ActionRow::builder()
+            .title("Presets")
+            .subtitle("Save this sound under a name, or put a saved one on this device")
+            .build();
+        preset_row.add_suffix(&preset_menu);
+        device.add(&preset_row);
         root.add(&device);
 
         let effects = if input { effects_list() } else { Vec::new() };
@@ -408,6 +439,8 @@ impl Page {
             stack,
             device_row,
             device_on,
+            preset_list,
+            preset_name,
             preamp,
             graph,
             values,
@@ -429,6 +462,25 @@ impl Page {
         ui.device_on.connect_active_notify(move |row| {
             let Some(ui) = weak.upgrade() else { return };
             ui.edit_profile(|p| p.enabled = row.is_active());
+        });
+        let weak = Rc::downgrade(&ui);
+        preset_popover.connect_show(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.fill_presets();
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        let save = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.save_preset();
+        };
+        let again = save.clone();
+        preset_save.connect_clicked(move |_| save());
+        ui.preset_name.connect_activate(move |_| again());
+        let weak = Rc::downgrade(&ui);
+        preset_import.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.import_preset_file();
         });
         let weak = Rc::downgrade(&ui);
         ui.preamp.connect_value_notify(move |row| {
@@ -531,6 +583,163 @@ impl Page {
             ui.show_profile();
         });
         self.toasts.add_toast(toast);
+    }
+
+    /// Lists the saved presets: click a name to load it, with export and delete beside it.
+    fn fill_presets(self: &Rc<Self>) {
+        while let Some(child) = self.preset_list.first_child() {
+            self.preset_list.remove(&child);
+        }
+        let names = preset::list();
+        if names.is_empty() {
+            let none = gtk::Label::new(Some("No presets saved yet"));
+            none.add_css_class("dim-label");
+            self.preset_list.append(&none);
+        }
+        for name in names {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            let load = gtk::Button::builder()
+                .label(&name)
+                .hexpand(true)
+                .css_classes(["flat"])
+                .tooltip_text("Load onto the selected device")
+                .build();
+            if let Some(label) = load.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
+                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            }
+            let export = gtk::Button::builder()
+                .icon_name("document-save-symbolic")
+                .css_classes(["flat"])
+                .tooltip_text("Export to a file")
+                .build();
+            let delete = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .css_classes(["flat"])
+                .tooltip_text("Delete")
+                .build();
+            row.append(&load);
+            row.append(&export);
+            row.append(&delete);
+            self.preset_list.append(&row);
+
+            let (weak, n) = (Rc::downgrade(self), name.clone());
+            load.connect_clicked(move |b| {
+                let Some(ui) = weak.upgrade() else { return };
+                if let Some(pop) = b.ancestor(gtk::Popover::static_type())
+                    && let Some(pop) = pop.downcast_ref::<gtk::Popover>()
+                {
+                    pop.popdown();
+                }
+                ui.load_preset(&n);
+            });
+            let (weak, n) = (Rc::downgrade(self), name.clone());
+            export.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.export_preset(&n);
+                }
+            });
+            let (weak, n) = (Rc::downgrade(self), name);
+            delete.connect_clicked(move |_| {
+                // Rebuilding the list removes this very button, so do it later.
+                let Some(ui) = weak.upgrade() else { return };
+                match preset::delete(&n) {
+                    Ok(()) => {
+                        gtk::glib::idle_add_local_once(move || ui.fill_presets());
+                    }
+                    Err(e) => ui.toast(&format!("{e:#}")),
+                }
+            });
+        }
+    }
+
+    fn save_preset(self: &Rc<Self>) {
+        let Some(device) = self.selected() else {
+            return;
+        };
+        let profile = self.shared.config().devices.get(&device).cloned();
+        let Some(profile) = profile else {
+            self.toast("Change something on this device first");
+            return;
+        };
+        match preset::save(self.preset_name.text().as_str(), &profile) {
+            Ok(name) => {
+                self.preset_name.set_text("");
+                self.toast(&format!("Saved preset {name}"));
+                self.fill_presets();
+            }
+            Err(e) => self.toast(&format!("{e:#}")),
+        }
+    }
+
+    /// Loads through `edit_profile`, so the sound changes live. The old sound can be restored.
+    fn load_preset(self: &Rc<Self>, name: &str) {
+        let Some(device) = self.selected() else {
+            return;
+        };
+        let loaded = match preset::load(name) {
+            Ok(p) => p,
+            Err(e) => return self.toast(&format!("{e:#}")),
+        };
+        let before = self.shared.config().devices.get(&device).cloned();
+        self.edit_profile(|p| preset::apply(&loaded, p));
+        self.show_profile();
+        let toast = adw::Toast::builder()
+            .title(format!("Loaded preset {name}"))
+            .button_label("Undo")
+            .build();
+        let weak = Rc::downgrade(self);
+        toast.connect_button_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.shared.edit(|c| match &before {
+                Some(p) => {
+                    c.devices.insert(device.clone(), p.clone());
+                }
+                None => {
+                    c.devices.remove(&device);
+                }
+            });
+            ui.show_profile();
+        });
+        self.toasts.add_toast(toast);
+    }
+
+    fn export_preset(self: &Rc<Self>, name: &str) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Export preset")
+            .initial_name(format!("{name}.toml"))
+            .build();
+        let parent = self.root.root().and_downcast::<gtk::Window>();
+        let (ui, name) = (self.clone(), name.to_string());
+        dialog.save(parent.as_ref(), gtk::gio::Cancellable::NONE, move |file| {
+            let Some(path) = file.ok().and_then(|f| f.path()) else {
+                return;
+            };
+            match preset::export(&name, &path) {
+                Ok(()) => ui.toast(&format!("Exported preset {name}")),
+                Err(e) => ui.toast(&format!("Export failed: {e:#}")),
+            }
+        });
+    }
+
+    fn import_preset_file(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Import preset file")
+            .build();
+        let parent = self.root.root().and_downcast::<gtk::Window>();
+        let ui = self.clone();
+        dialog.open(parent.as_ref(), gtk::gio::Cancellable::NONE, move |file| {
+            let Some(path) = file.ok().and_then(|f| f.path()) else {
+                return;
+            };
+            match preset::import(&path, None) {
+                Ok(name) => {
+                    ui.toast(&format!("Imported preset {name}"));
+                    ui.fill_presets();
+                }
+                Err(e) => ui.toast(&format!("Import failed: {e:#}")),
+            }
+        });
     }
 
     fn selected(&self) -> Option<String> {
