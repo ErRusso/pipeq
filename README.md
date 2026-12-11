@@ -36,6 +36,8 @@ hardware and other routing tools, such as
   [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
 - Named presets: save a device's bands, preamp and effects under a name, load
   them onto any device, delete them, or share them as a TOML file.
+- AutoEq search: find a headphone model in the settings window (or with
+  `pipeq autoeq`) and load its profile in one click.
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
 - libadwaita settings window with separate Output and Microphone tabs, a tray
@@ -79,6 +81,7 @@ pipeq                                   # run in the tray and apply the EQ
 pipeq settings                          # open the window
 pipeq devices                           # list devices; "EQ" marks equalized ones
 pipeq import <device> ParametricEQ.txt  # load a profile into a device
+pipeq autoeq <device> "HD 600"          # search AutoEq online, load the profile
 pipeq studio <mic>                      # studio sound on a microphone
 pipeq preset save <device> <name>       # save a device's sound as a preset
 pipeq preset load <name> <device>       # put a preset on a device
@@ -95,9 +98,17 @@ In the settings window, the **Presets** row of each tab does the same: click a
 name to load it (with an Undo), or save, export, delete and import files.
 Loading a preset switches the device on and replaces its whole sound.
 
-For measured headphone profiles, find your model in
-[AutoEq's results](https://github.com/jaakkopasanen/AutoEq/tree/master/results),
-download its `ParametricEQ.txt` and import it.
+For measured headphone profiles, use **Search AutoEq** on the Output tab, or
+`pipeq autoeq <device> <query>`. If the query matches several profiles (the same
+model measured by different people), the command lists them; run it again with
+the result number, for example `pipeq autoeq <device> "HD 600" 1`. You can also
+download a `ParametricEQ.txt` from
+[AutoEq's results](https://github.com/jaakkopasanen/AutoEq/tree/master/results)
+and import it.
+
+The search needs the internet only the first time. The index (refreshed after a
+week) and each profile are cached in `~/.cache/pipeq`; if GitHub cannot be
+reached, a cached index is still used and other failures show a message.
 
 Settings live in `~/.config/pipeq/config.toml` and are reloaded when edited:
 
