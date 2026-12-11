@@ -1,6 +1,7 @@
 mod audio;
 mod autostart;
 mod config;
+mod crossfeed;
 mod curve;
 mod effects;
 mod graph;

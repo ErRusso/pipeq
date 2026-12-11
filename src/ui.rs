@@ -2,6 +2,7 @@
 
 use crate::autostart;
 use crate::config::{Band, Kind, MAX_BANDS, Profile};
+use crate::crossfeed::Crossfeed;
 use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
 use crate::graph::{self, Area};
 use crate::import;
@@ -35,7 +36,7 @@ struct Page {
     graph: gtk::DrawingArea,
     values: adw::ExpanderRow,
     band_rows: RefCell<Vec<BandRow>>,
-    /// Empty for outputs.
+    /// Microphone effects, or crossfeed for outputs.
     effects: Vec<Effect>,
     /// Band under the pointer or being dragged.
     active: Cell<Option<usize>>,
@@ -123,6 +124,15 @@ fn effect_row(
         switch,
         params,
     }
+}
+
+fn output_effects() -> Vec<Effect> {
+    vec![
+        effect!("Crossfeed", "Let each ear hear a little of the other channel, like speakers (stereo only)", crossfeed: Crossfeed, [
+            param!("Crossfeed level below direct (dB)", (1.0, 15.0, 0.5, 1), crossfeed, level),
+            param!("Cutoff (Hz)", (300.0, 2000.0, 50.0, 0), crossfeed, cutoff)
+        ]),
+    ]
 }
 
 fn effects_list() -> Vec<Effect> {
@@ -284,7 +294,11 @@ impl Page {
         device.add(&device_on);
         root.add(&device);
 
-        let effects = if input { effects_list() } else { Vec::new() };
+        let effects = if input {
+            effects_list()
+        } else {
+            output_effects()
+        };
         let studio_button = gtk::Button::builder()
             .label("Apply")
             .valign(gtk::Align::Center)
@@ -320,6 +334,10 @@ impl Page {
                 let text = format!("For all effects, install {}", missing.join(" and "));
                 group.set_description(Some(&text));
             }
+            root.add(&group);
+        } else {
+            let group = adw::PreferencesGroup::builder().title("Effects").build();
+            effects.iter().for_each(|e| group.add(&e.row));
             root.add(&group);
         }
 

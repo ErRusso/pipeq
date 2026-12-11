@@ -31,6 +31,9 @@ hardware and other routing tools, such as
   [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
   (Arch: `noise-suppression-for-voice`), the others the
   [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
+- Headphone crossfeed (Output tab): each ear also hears the other channel,
+  quieter, low-passed and slightly delayed, in the style of bs2b. It uses
+  PipeWire's own filter types, so it needs no plugin.
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
 - libadwaita settings window with separate Output and Microphone tabs, a tray
@@ -111,7 +114,19 @@ makeup = 4.0        # dB
 The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser` (`threshold`,
 `freq`) and `limiter` (`ceiling`).
 
+Crossfeed is an optional table too, for outputs:
+
+```toml
+[devices."alsa_output.pci-0000_00_1f.3.analog-stereo".crossfeed]
+level = 4.5         # dB below the direct sound, 1 to 15
+cutoff = 700.0      # Hz, 300 to 2000
+```
+
 ## Good to know
+
+- Crossfeed works on two-channel devices only. While it is on, the EQ runs once
+  per channel and the microphone effects are not applied. Switching it on or off
+  reloads the graph (a short gap in the sound); changing level or cutoff does not.
 
 - The studio preset's levels suit a mic peaking around -17 dB. For a quieter or
   louder one, adjust the gate and compressor thresholds.
