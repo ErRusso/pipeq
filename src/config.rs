@@ -326,7 +326,7 @@ impl Chain {
             b.q,
             b.gain
         ));
-        self.link(&name, "In", "Out");
+        self.link(name, "In", "Out");
         self.shape.push(b.kind.builtin().to_string());
         for (control, value) in [("Freq", b.freq), ("Q", b.q), ("Gain", b.gain)] {
             self.controls
