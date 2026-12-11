@@ -45,6 +45,8 @@ struct Page {
     band_rows: RefCell<Vec<BandRow>>,
     /// Empty for outputs.
     effects: Vec<Effect>,
+    /// Room correction, outputs only.
+    convolver: Option<Rc<crate::convolver_ui::Row>>,
     /// Band under the pointer or being dragged.
     active: Cell<Option<usize>>,
     /// `node.name` of each entry in the device list.
@@ -353,6 +355,10 @@ impl Page {
             sound.add(&loudness_row);
             root.add(&sound);
         }
+        let convolver = (!input).then(crate::convolver_ui::Row::new);
+        if let Some(c) = &convolver {
+            root.add(&c.group);
+        }
 
         let effects = if input { effects_list() } else { Vec::new() };
         let studio_button = gtk::Button::builder()
@@ -497,11 +503,20 @@ impl Page {
             values,
             band_rows: Default::default(),
             effects,
+            convolver,
             active: Cell::new(None),
             names: Default::default(),
             loading: Cell::new(false),
         });
 
+        if let Some(c) = &ui.convolver {
+            let weak = Rc::downgrade(&ui);
+            c.connect_edit(move |change| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.edit_profile(change);
+                }
+            });
+        }
         let weak = Rc::downgrade(&ui);
         ui.device_row.connect_selected_notify(move |_| {
             let Some(ui) = weak.upgrade() else { return };
@@ -1079,6 +1094,9 @@ impl Page {
         self.preamp.set_value(profile.preamp);
         self.bass.set_value(profile.bass_boost.unwrap_or(0.0));
         self.loudness.set_value(profile.loudness.unwrap_or(0.0));
+        if let Some(c) = &self.convolver {
+            c.show(&profile);
+        }
         for e in &self.effects {
             // Switching one on opens it; keep that to the user's own clicks.
             let open = e.row.is_expanded();

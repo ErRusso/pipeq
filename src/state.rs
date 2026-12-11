@@ -14,6 +14,8 @@ pub struct State {
     /// An edit waiting to be applied and saved (spin buttons fire rapidly).
     pending: Cell<Option<Instant>>,
     seen: Cell<Option<SystemTime>>,
+    /// Impulse-response checks seen so far.
+    checks: Cell<u64>,
 }
 
 #[derive(Clone)]
@@ -34,7 +36,19 @@ impl Shared {
             audio,
             pending: Cell::new(None),
             seen: Cell::new(modified()),
+            checks: Cell::new(0),
         }))
+    }
+
+    /// An impulse-response file was checked on its worker thread: apply the
+    /// graphs again, now that it is known whether the convolver can load.
+    pub fn convolver_checked(&self) -> bool {
+        let now = crate::convolver::generation();
+        if now == self.0.checks.replace(now) {
+            return false;
+        }
+        self.0.audio.set(self.config().desired());
+        true
     }
 
     pub fn config(&self) -> Config {

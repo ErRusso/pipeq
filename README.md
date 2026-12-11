@@ -38,6 +38,8 @@ hardware and other routing tools, such as
   them onto any device, delete them, or share them as a TOML file.
 - AutoEq search: find a headphone model in the settings window (or with
   `pipeq autoeq`) and load its profile in one click.
+- Room correction and speaker simulation: convolve an output with an impulse
+  response (WAV file), before the EQ bands.
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
 - libadwaita settings window with separate Output and Microphone tabs, a tray
@@ -89,6 +91,7 @@ pipeq preset list                       # list presets
 pipeq preset delete <name>
 pipeq preset export <name> <file>       # write a preset file to share
 pipeq preset import <file> [name]       # store a shared preset file
+pipeq convolver <device> room.wav [dB]  # room correction; `off` removes it
 ```
 
 Presets are TOML files in `~/.config/pipeq/presets/`, with the same keys as a
@@ -149,7 +152,26 @@ makeup = 4.0        # dB
 The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser` (`threshold`,
 `freq`) and `limiter` (`ceiling`).
 
+The convolver is an optional table in an output's profile. `path` must be
+absolute; `gain` (dB) is applied after the convolution:
+
+```toml
+[devices."alsa_output.pci-0000_00_1f.3.analog-stereo".convolver]
+path = "/home/me/room-correction.wav"
+gain = -3.0
+```
+
+The file is checked in the background (it must exist and be a WAV file). If it
+is not usable, the settings window says why and the convolver is left out, so
+the EQ still loads. Changing the file reloads the device's graph, which can
+click once; changing the gain does not.
+
 ## Good to know
+
+- Impulse responses: a mono file is used as it is. PipeWire runs a device's
+  graph once per channel, so every channel gets the same response. From a
+  stereo (or larger) file only the first channel is read.
+- Long impulse responses cost CPU and add latency.
 
 - The studio preset's levels suit a mic peaking around -17 dB. For a quieter or
   louder one, adjust the gate and compressor thresholds.
