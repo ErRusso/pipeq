@@ -1,5 +1,6 @@
 //! The libadwaita settings window: one tab for outputs, one for microphones.
 
+use crate::autoeq_ui;
 use crate::autostart;
 use crate::config::{Band, Kind, MAX_BANDS, Profile};
 use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
@@ -369,6 +370,15 @@ impl Page {
             .valign(gtk::Align::Center)
             .build();
         import_row.add_suffix(&import_button);
+        let autoeq_row = adw::ActionRow::builder()
+            .title("Search AutoEq")
+            .subtitle("Find a headphone model online and import its profile")
+            .build();
+        let autoeq_button = gtk::Button::builder()
+            .label("Search…")
+            .valign(gtk::Align::Center)
+            .build();
+        autoeq_row.add_suffix(&autoeq_button);
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .css_classes(["boxed-list"])
@@ -377,6 +387,7 @@ impl Page {
         list.append(&values);
         // AutoEq measures headphones, so importing is for outputs.
         if !input {
+            list.append(&autoeq_row);
             list.append(&import_row);
         }
         bands.add(&list);
@@ -492,6 +503,21 @@ impl Page {
                     Ok(()) => ui.show_profile(),
                     Err(e) => ui.toast(&format!("Import failed: {e:#}")),
                 }
+            });
+        });
+
+        let weak = Rc::downgrade(&ui);
+        autoeq_button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let parent = ui.root.root().and_downcast::<gtk::Window>();
+            let target = ui.clone();
+            autoeq_ui::open(parent.as_ref(), move |preamp, bands, name| {
+                target.edit_profile(|p| {
+                    p.preamp = preamp;
+                    p.bands = bands;
+                });
+                target.show_profile();
+                target.toast(&format!("Imported {name}"));
             });
         });
 

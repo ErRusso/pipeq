@@ -1,4 +1,6 @@
 mod audio;
+mod autoeq;
+mod autoeq_ui;
 mod autostart;
 mod config;
 mod curve;
@@ -32,6 +34,8 @@ Usage: pipeq [COMMAND]
   settings               open the settings window
   devices                list hardware outputs and microphones
   import <device> <file> load a ParametricEQ.txt into a device's profile
+  autoeq <device> <query> [n]
+                         search AutoEq online and load a headphone profile
   studio <mic>           make a microphone sound like a studio mic
   config-path            print the configuration file path";
 
@@ -47,6 +51,8 @@ fn main() -> Result<()> {
         ["settings"] => run(true),
         ["devices"] => devices(),
         ["import", device, file] => import_file(device, file),
+        ["autoeq", device, query] => autoeq_import(device, query, None),
+        ["autoeq", device, query, n] => autoeq_import(device, query, Some(n)),
         ["studio", device] => studio(device),
         ["config-path"] => {
             println!("{}", config::path().display());
@@ -91,6 +97,43 @@ fn import_file(device: &str, file: &str) -> Result<()> {
         Ok(p.bands.len())
     })?;
     println!("imported {bands} bands into {device}");
+    Ok(())
+}
+
+/// Searches AutoEq. A single match, or the match chosen with `n` (1-based),
+/// is loaded; several matches are listed.
+fn autoeq_import(device: &str, query: &str, n: Option<&str>) -> Result<()> {
+    let choice = match n {
+        Some(n) => Some(
+            n.parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .with_context(|| format!("{n} is not a result number"))?,
+        ),
+        None => None,
+    };
+    let entries = autoeq::index()?;
+    let hits = autoeq::search(&entries, query, 20);
+    let entry = match (hits.as_slice(), choice) {
+        ([], _) => bail!("no AutoEq profile matches \"{query}\""),
+        ([only], None) => only,
+        (hits, None) => {
+            for (i, e) in hits.iter().enumerate() {
+                println!("{:>2}  {}  ({})", i + 1, e.name, e.source);
+            }
+            bail!("{} matches; add a result number to choose one", hits.len())
+        }
+        (hits, Some(n)) => hits
+            .get(n - 1)
+            .with_context(|| format!("there is no result {n}; there are {}", hits.len()))?,
+    };
+    let text = autoeq::profile(entry)?;
+    let bands = edit_device(device, |p| {
+        p.enabled = true;
+        import::apply(p, &text)?;
+        Ok(p.bands.len())
+    })?;
+    println!("imported {} ({bands} bands) into {device}", entry.name);
     Ok(())
 }
 
