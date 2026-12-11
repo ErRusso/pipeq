@@ -1,6 +1,8 @@
 mod audio;
 mod autostart;
 mod config;
+mod convolver;
+mod convolver_ui;
 mod curve;
 mod effects;
 mod graph;
@@ -33,6 +35,9 @@ Usage: pipeq [COMMAND]
   devices                list hardware outputs and microphones
   import <device> <file> load a ParametricEQ.txt into a device's profile
   studio <mic>           make a microphone sound like a studio mic
+  convolver <device> <ir.wav> [gain-dB]
+                         room correction with an impulse response
+  convolver <device> off switch the convolver off
   config-path            print the configuration file path";
 
 fn main() -> Result<()> {
@@ -48,6 +53,8 @@ fn main() -> Result<()> {
         ["devices"] => devices(),
         ["import", device, file] => import_file(device, file),
         ["studio", device] => studio(device),
+        ["convolver", device, file] => convolver_cmd(device, file, None),
+        ["convolver", device, file, gain] => convolver_cmd(device, file, Some(gain)),
         ["config-path"] => {
             println!("{}", config::path().display());
             Ok(())
@@ -107,6 +114,40 @@ fn studio(device: &str) -> Result<()> {
     if !plugins.lsp {
         println!("install lsp-plugins-lv2 for the gate, compressor, de-esser and limiter");
     }
+    Ok(())
+}
+
+/// `file` is an impulse response (WAV) or `off`. It is checked here, and the
+/// profile is left alone when the file is not usable.
+fn convolver_cmd(device: &str, file: &str, gain: Option<&str>) -> Result<()> {
+    let gain = gain
+        .map(|g| {
+            g.parse::<f64>()
+                .ok()
+                .filter(|g| g.is_finite())
+                .with_context(|| format!("{g} is not a gain in dB"))
+        })
+        .transpose()?;
+    if file == "off" {
+        edit_device(device, |p| {
+            p.convolver = None;
+            Ok(())
+        })?;
+        println!("convolver off on {device}");
+        return Ok(());
+    }
+    let path = std::fs::canonicalize(file).with_context(|| format!("could not find {file}"))?;
+    let info = convolver::probe(&path).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    edit_device(device, |p| {
+        p.enabled = true;
+        let c = p.convolver.get_or_insert_with(Default::default);
+        c.path = path.clone();
+        if let Some(g) = gain {
+            c.gain = g;
+        }
+        Ok(())
+    })?;
+    println!("convolver set on {device}: {}", info.describe());
     Ok(())
 }
 
@@ -256,6 +297,7 @@ fn start(
         shared.flush_if_settled();
         stale |= shared.reload();
         stale |= shared.poll_devices();
+        stale |= shared.convolver_checked();
         if stale {
             let window = slot.borrow().as_ref().and_then(|r| r.window.clone());
             if let Some(w) = window {

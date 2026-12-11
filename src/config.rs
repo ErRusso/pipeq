@@ -1,5 +1,6 @@
 //! EQ profiles, one per device (`node.name`), stored as TOML.
 
+use crate::convolver::{self, Convolver};
 use crate::effects::{self, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins, Stage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ pub struct Graph {
     /// The `filter.graph` description.
     pub text: String,
     /// Filter types in order; equal shapes differ only in `controls`.
-    pub shape: Vec<&'static str>,
+    pub shape: Vec<String>,
     pub controls: Vec<(String, f32)>,
 }
 
@@ -102,6 +103,8 @@ pub struct Profile {
     pub enabled: bool,
     pub preamp: f64,
     pub bands: Vec<Band>,
+    /// Room correction with an impulse response, off when absent.
+    pub convolver: Option<Convolver>,
     /// Effects, off when absent.
     pub denoise: Option<Denoise>,
     pub gate: Option<Gate>,
@@ -117,6 +120,7 @@ impl Default for Profile {
             enabled: true,
             preamp: 0.0,
             bands: Vec::new(),
+            convolver: None,
             denoise: None,
             gate: None,
             compressor: None,
@@ -133,6 +137,7 @@ impl Profile {
         for b in &mut self.bands {
             *b = b.clamped();
         }
+        self.convolver.iter_mut().for_each(Convolver::normalize);
         self.denoise.iter_mut().for_each(Denoise::normalize);
         self.gate.iter_mut().for_each(Gate::normalize);
         self.compressor.iter_mut().for_each(Compressor::normalize);
@@ -175,6 +180,10 @@ impl Profile {
         if let Some(d) = p.denoise.filter(|_| plugins.rnnoise) {
             chain.effect(effects::denoise_stage(d));
         }
+        // Only a checked file: PipeWire would reject the whole graph otherwise.
+        if let Some(c) = p.convolver.as_ref().filter(|c| convolver::ready(&c.path)) {
+            chain.convolver(c);
+        }
         for (i, b) in p.bands.iter().enumerate() {
             chain.band(i, b);
         }
@@ -193,7 +202,7 @@ struct Chain {
     links: String,
     /// The last node and the name of its output port.
     last: (String, &'static str),
-    shape: Vec<&'static str>,
+    shape: Vec<String>,
     controls: Vec<(String, f32)>,
 }
 
@@ -228,11 +237,28 @@ impl Chain {
             b.gain
         ));
         self.link(&name, "In", "Out");
-        self.shape.push(b.kind.builtin());
+        self.shape.push(b.kind.builtin().to_string());
         for (control, value) in [("Freq", b.freq), ("Q", b.q), ("Gain", b.gain)] {
             self.controls
                 .push((format!("{name}:{control}"), value as f32));
         }
+    }
+
+    /// The impulse response (a mono node reading `channel = 0` of the file),
+    /// then its level as a flat gain, like the preamp. The file is part of the
+    /// shape: it cannot change without loading the graph again.
+    fn convolver(&mut self, c: &Convolver) {
+        self.nodes.push_str(&format!(
+            " {{ type = builtin name = conv label = convolver config = {{ filename = {} channel = 0 }} }} {{ type = builtin name = cgain label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {:.3} }} }}",
+            convolver::quote(&c.path.to_string_lossy()),
+            c.gain
+        ));
+        self.link("conv", "In", "Out");
+        self.link("cgain", "In", "Out");
+        self.shape
+            .push(format!("convolver:{}", c.path.to_string_lossy()));
+        self.controls
+            .push(("cgain:Gain".to_string(), c.gain as f32));
     }
 
     fn effect(&mut self, s: Stage) {
@@ -247,7 +273,7 @@ impl Chain {
             s.plugin, s.name
         ));
         self.link(s.name, s.input, s.output);
-        self.shape.push(s.name);
+        self.shape.push(s.name.to_string());
         for (port, value) in s.controls {
             self.controls.push((format!("{}:{port}", s.name), value));
         }
@@ -362,6 +388,76 @@ mod tests {
         assert!(p.graph(ALL).controls.contains(&("b0:Gain".into(), 3.0)));
         p.bands[0].kind = Kind::LowShelf;
         assert_ne!(p.graph(ALL).shape, before.shape);
+    }
+
+    fn with_ir(path: &str, gain: f64) -> Profile {
+        let path = PathBuf::from(path);
+        convolver::assume_ready(
+            &path,
+            convolver::Info {
+                channels: 1,
+                rate: 48000,
+                frames: 100,
+            },
+        );
+        Profile {
+            bands: vec![Band::default()],
+            convolver: Some(Convolver { path, gain }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn convolver_sits_between_preamp_and_bands() {
+        let g = with_ir("/ir/room \"A\".wav", -3.0).graph(ALL);
+        assert!(g.text.contains(
+            "name = conv label = convolver config = { filename = \"/ir/room \\\"A\\\".wav\" channel = 0 }"
+        ));
+        assert!(g.text.contains("output = \"pre:Out\" input = \"conv:In\""));
+        assert!(
+            g.text
+                .contains("output = \"conv:Out\" input = \"cgain:In\"")
+        );
+        assert!(g.text.contains("output = \"cgain:Out\" input = \"b0:In\""));
+        assert!(g.text.contains(
+            "name = cgain label = bq_highshelf control = { Freq = 0.0 Q = 1.0 Gain = -3.000 }"
+        ));
+        assert!(g.controls.contains(&("cgain:Gain".into(), -3.0)));
+    }
+
+    #[test]
+    fn convolver_file_change_reloads_but_gain_does_not() {
+        let a = with_ir("/ir/a.wav", 0.0).graph(ALL);
+        let louder = with_ir("/ir/a.wav", 4.0).graph(ALL);
+        let other = with_ir("/ir/b.wav", 0.0).graph(ALL);
+        assert_eq!(a.shape, louder.shape);
+        assert_ne!(a.text, louder.text);
+        assert_ne!(a.shape, other.shape);
+        let mut off = with_ir("/ir/a.wav", 0.0);
+        off.convolver = None;
+        assert_ne!(a.shape, off.graph(ALL).shape);
+    }
+
+    #[test]
+    fn unchecked_or_bad_file_leaves_the_convolver_out() {
+        let mut p = with_ir("/ir/a.wav", 0.0);
+        p.convolver.as_mut().unwrap().path = PathBuf::new();
+        assert!(!p.graph(ALL).text.contains("convolver"));
+        p.convolver.as_mut().unwrap().path = "/nonexistent/pipeq-test.wav".into();
+        let g = p.graph(ALL);
+        assert!(!g.text.contains("convolver") && g.text.contains("b0"));
+    }
+
+    #[test]
+    fn convolver_table_round_trips() {
+        let c: Config = toml::from_str(
+            "[devices.x.convolver]\npath = \"/ir/a.wav\"\ngain = -2.5\n[devices.y]\n",
+        )
+        .unwrap();
+        assert_eq!(c.devices["x"].convolver.as_ref().unwrap().gain, -2.5);
+        assert!(c.devices["y"].convolver.is_none());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
     }
 
     #[test]

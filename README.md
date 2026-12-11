@@ -31,6 +31,8 @@ hardware and other routing tools, such as
   [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
   (Arch: `noise-suppression-for-voice`), the others the
   [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
+- Room correction and speaker simulation: convolve an output with an impulse
+  response (WAV file), before the EQ bands.
 - Import of `ParametricEQ.txt` files, the format used by
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) and EqualizerAPO.
 - libadwaita settings window with separate Output and Microphone tabs, a tray
@@ -75,6 +77,7 @@ pipeq settings                          # open the window
 pipeq devices                           # list devices; "EQ" marks equalized ones
 pipeq import <device> ParametricEQ.txt  # load a profile into a device
 pipeq studio <mic>                      # studio sound on a microphone
+pipeq convolver <device> room.wav [dB]  # room correction; `off` removes it
 ```
 
 For measured headphone profiles, find your model in
@@ -111,7 +114,26 @@ makeup = 4.0        # dB
 The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser` (`threshold`,
 `freq`) and `limiter` (`ceiling`).
 
+The convolver is an optional table in an output's profile. `path` must be
+absolute; `gain` (dB) is applied after the convolution:
+
+```toml
+[devices."alsa_output.pci-0000_00_1f.3.analog-stereo".convolver]
+path = "/home/me/room-correction.wav"
+gain = -3.0
+```
+
+The file is checked in the background (it must exist and be a WAV file). If it
+is not usable, the settings window says why and the convolver is left out, so
+the EQ still loads. Changing the file reloads the device's graph, which can
+click once; changing the gain does not.
+
 ## Good to know
+
+- Impulse responses: a mono file is used as it is. PipeWire runs a device's
+  graph once per channel, so every channel gets the same response. From a
+  stereo (or larger) file only the first channel is read.
+- Long impulse responses cost CPU and add latency.
 
 - The studio preset's levels suit a mic peaking around -17 dB. For a quieter or
   louder one, adjust the gate and compressor thresholds.
