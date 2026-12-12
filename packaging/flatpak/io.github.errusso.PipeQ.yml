@@ -42,8 +42,6 @@ modules:
       - cargo --offline build --release --locked
       - install -Dm755 target/release/pipeq /app/bin/pipeq
       - install -Dm644 data/io.github.errusso.PipeQ.desktop /app/share/applications/io.github.errusso.PipeQ.desktop
-      # Exported files must start with the app ID, so the icon is renamed.
-      - sed -i 's|^Icon=.*|Icon=io.github.errusso.PipeQ|' /app/share/applications/io.github.errusso.PipeQ.desktop
       - install -Dm644 assets/pipeq.svg /app/share/icons/hicolor/scalable/apps/io.github.errusso.PipeQ.svg
       - install -Dm644 packaging/flatpak/io.github.errusso.PipeQ.metainfo.xml /app/share/metainfo/io.github.errusso.PipeQ.metainfo.xml
     sources:
