@@ -4,6 +4,6 @@ Name=PipeQ
 GenericName=Equalizer
 Comment=Per-device equalizer for headphones, speakers and microphones
 Exec=pipeq settings
-Icon=pipeq
+Icon=io.github.errusso.PipeQ
 Terminal=false
 Categories=AudioVideo;Audio;

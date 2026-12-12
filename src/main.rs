@@ -270,6 +270,8 @@ fn run(settings: bool) -> Result<()> {
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
 
+    app.connect_startup(|_| gtk::Window::set_default_icon_name(APP_ID));
+
     let signal = Arc::new(AtomicBool::new(false));
     let flag = signal.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
