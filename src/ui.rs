@@ -4,10 +4,11 @@ use crate::autoeq_ui;
 use crate::autostart;
 use crate::config::{Band, Kind, MAX_BANDS, Profile};
 use crate::crossfeed::Crossfeed;
-use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
+use crate::effects::{AutoLevel, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
 use crate::graph::{self, Area};
 use crate::import;
 use crate::preset;
+use crate::soundboard_ui;
 use crate::spectrum::{FLOOR_DB, FPS};
 use crate::state::Shared;
 use adw::prelude::*;
@@ -21,6 +22,7 @@ pub struct Window {
     master: gtk::Switch,
     off: adw::Banner,
     pages: [Rc<Page>; 2],
+    soundboard: Rc<soundboard_ui::Page>,
     /// Set while the master switch is filled from the config.
     loading: Cell<bool>,
     spectrum_running: Cell<bool>,
@@ -164,6 +166,10 @@ fn effects_list() -> Vec<Effect> {
             param!("Threshold (dB)", (-80.0, 0.0, 1.0, 0), gate, threshold),
             param!("Gain when closed (dB)", (-60.0, 0.0, 1.0, 0), gate, reduction)
         ]),
+        effect!("Auto level", "Keep your voice at the same loudness when you move closer or further", autolevel: AutoLevel, [
+            param!("Target loudness (LUFS)", (-40.0, -10.0, 1.0, 0), autolevel, target),
+            param!("Maximum boost (dB)", (0.0, 36.0, 1.0, 0), autolevel, max_gain)
+        ]),
         effect!("Compressor", "Even out loud and quiet speech", compressor: Compressor, [
             param!("Threshold (dB)", (-60.0, 0.0, 1.0, 0), compressor, threshold),
             param!("Ratio", (1.0, 20.0, 0.5, 1), compressor, ratio),
@@ -199,6 +205,13 @@ impl Window {
         ] {
             views.add_titled_with_icon(&page.stack, Some(title), title, icon);
         }
+        let soundboard = soundboard_ui::Page::new(shared.clone(), toasts.clone());
+        views.add_titled_with_icon(
+            &soundboard.root,
+            Some("Soundboard"),
+            "Soundboard",
+            "media-playback-start-symbolic",
+        );
 
         let master = gtk::Switch::builder()
             .valign(gtk::Align::Center)
@@ -251,6 +264,7 @@ impl Window {
             master,
             off,
             pages,
+            soundboard,
             loading: Cell::new(false),
             spectrum_running: Cell::new(false),
         });
@@ -331,6 +345,7 @@ impl Window {
         self.loading.set(false);
         self.off.set_revealed(!enabled);
         self.pages.iter().for_each(Page::refresh);
+        self.soundboard.refresh();
     }
 }
 

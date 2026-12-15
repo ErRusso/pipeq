@@ -11,6 +11,8 @@ mod effects;
 mod graph;
 mod import;
 mod preset;
+mod soundboard;
+mod soundboard_ui;
 mod spectrum;
 mod state;
 mod tray;
@@ -50,6 +52,11 @@ Usage: pipeq [COMMAND]
   convolver <device> <ir.wav> [gain-dB]
                          room correction with an impulse response
   convolver <device> off switch the convolver off
+  sound add <file> [name]       put a sound on the soundboard
+  sound remove <name>    take a sound off
+  sound list             list the sounds
+  play <name>            play a sound (PipeQ must be running)
+  stop                   stop all sounds
   config-path            print the configuration file path";
 
 fn main() -> Result<()> {
@@ -70,6 +77,18 @@ fn main() -> Result<()> {
         ["preset", rest @ ..] => preset_command(rest),
         ["convolver", device, file] => convolver_cmd(device, file, None),
         ["convolver", device, file, gain] => convolver_cmd(device, file, Some(gain)),
+        ["sound", rest @ ..] => sound_command(rest),
+        ["play", name] => {
+            if Config::load(&config::path())?
+                .soundboard
+                .find(name)
+                .is_none()
+            {
+                bail!("there is no sound called {name}; see `pipeq sound list`");
+            }
+            tell_running(&["pipeq", "play", name])
+        }
+        ["stop"] => tell_running(&["pipeq", "stop"]),
         ["config-path"] => {
             println!("{}", config::path().display());
             Ok(())
@@ -84,7 +103,7 @@ fn main() -> Result<()> {
 
 /// Waits for the registry to go quiet.
 fn connected_devices() -> Vec<audio::Device> {
-    let audio = audio::Audio::start(Default::default());
+    let audio = audio::Audio::start(Default::default(), false);
     let mut list = Vec::new();
     while let Ok(latest) = audio.devices.recv_timeout(Duration::from_millis(500)) {
         list = latest;
@@ -257,6 +276,46 @@ fn edit_device<T>(device: &str, change: impl FnOnce(&mut Profile) -> Result<T>) 
     Ok(out)
 }
 
+fn sound_command(args: &[&str]) -> Result<()> {
+    let path = config::path();
+    let mut config = Config::load(&path)?;
+    match args {
+        ["list"] => {
+            for s in &config.soundboard.sounds {
+                println!("{}\n          {}", s.name, s.path.display());
+            }
+            return Ok(());
+        }
+        ["add", file] | ["add", file, _] => {
+            let file =
+                std::fs::canonicalize(file).with_context(|| format!("could not find {file}"))?;
+            soundboard::check(&file)?;
+            let name = config.soundboard.add(file, args.get(2).copied());
+            println!("added sound {name}");
+        }
+        ["remove", name] => {
+            if config.soundboard.find(name).is_none() {
+                bail!("there is no sound called {name}");
+            }
+            config.soundboard.sounds.retain(|s| s.name != *name);
+            println!("removed sound {name}");
+        }
+        _ => bail!("unknown sound command\n\n{HELP}"),
+    }
+    config.save(&path)
+}
+
+/// Hands a command to the instance that is already running.
+fn tell_running(args: &[&str]) -> Result<()> {
+    let app = gio::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_COMMAND_LINE);
+    app.register(None::<&gio::Cancellable>)?;
+    if !app.is_remote() {
+        bail!("PipeQ is not running; start it with `pipeq`");
+    }
+    app.run_with_args(args);
+    Ok(())
+}
+
 struct Running {
     shared: Shared,
     window: Option<Rc<ui::Window>>,
@@ -282,12 +341,28 @@ fn run(settings: bool) -> Result<()> {
     let slot = running.clone();
     // Runs in the first instance, also on behalf of later `pipeq settings`.
     app.connect_command_line(move |app, line| {
-        let wants_settings = line.arguments().iter().any(|a| a == "settings");
+        let args = line.arguments();
+        let wants_settings = args.get(1).is_some_and(|a| a == "settings");
         if let Some(config) = initial.borrow_mut().take() {
             start(app, config, &slot, signal.clone());
         }
         if wants_settings {
             show_settings(app, &slot);
+        }
+        if let Some(r) = slot.borrow().as_ref() {
+            match args.get(1).and_then(|a| a.to_str()) {
+                Some("play") => {
+                    // The sound may have been added a moment ago.
+                    r.shared.reload();
+                    if let Some(name) = args.get(2).and_then(|a| a.to_str())
+                        && let Err(e) = r.shared.play(name)
+                    {
+                        eprintln!("pipeq: {e:#}");
+                    }
+                }
+                Some("stop") => r.shared.stop_sounds(),
+                _ => {}
+            }
         }
         glib::ExitCode::SUCCESS
     });
@@ -298,6 +373,9 @@ fn run(settings: bool) -> Result<()> {
         &["pipeq"]
     };
     let code = app.run_with_args(argv);
+    if let Some(r) = running.borrow().as_ref() {
+        r.shared.stop_sounds();
+    }
     // Dropping the audio handle removes the EQ from every device.
     running.borrow_mut().take();
     if code != glib::ExitCode::SUCCESS {
@@ -331,6 +409,12 @@ fn start(
         enabled: config.enabled,
         devices: Vec::new(),
         autostart: autostart::enabled(),
+        sounds: config
+            .soundboard
+            .sounds
+            .iter()
+            .map(|s| s.name.clone())
+            .collect(),
         events: tx,
     };
     let tray = tray
@@ -348,6 +432,7 @@ fn start(
     let mut shown = shared.config().enabled;
     let mut menu_devices: Vec<tray::TrayDevice> = Vec::new();
     let mut menu_autostart = autostart::enabled();
+    let mut menu_sounds = shared.sound_names();
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let mut quit = signal.load(Ordering::SeqCst);
         let mut stale = false;
@@ -382,10 +467,17 @@ fn start(
                         eprintln!("pipeq: autostart: {e:#}");
                     }
                 }
+                TrayEvent::Play(name) => {
+                    if let Err(e) = shared.play(&name) {
+                        eprintln!("pipeq: {e:#}");
+                    }
+                }
+                TrayEvent::StopSounds => shared.stop_sounds(),
                 TrayEvent::Quit => quit = true,
             }
         }
         shared.flush_if_settled();
+        shared.reap_sounds();
         stale |= shared.reload();
         stale |= shared.poll_devices();
         stale |= shared.convolver_checked();
@@ -398,18 +490,26 @@ fn start(
         let enabled = shared.config().enabled;
         let devices = shared.tray_devices();
         let at_login = autostart::enabled();
-        if enabled != shown || devices != menu_devices || at_login != menu_autostart {
+        let sounds = shared.sound_names();
+        if enabled != shown
+            || devices != menu_devices
+            || at_login != menu_autostart
+            || sounds != menu_sounds
+        {
             shown = enabled;
             menu_autostart = at_login;
             if let Some(t) = &tray {
                 let devices = devices.clone();
+                let sounds = sounds.clone();
                 t.update(move |t| {
                     t.enabled = enabled;
                     t.devices = devices;
                     t.autostart = at_login;
+                    t.sounds = sounds;
                 });
             }
             menu_devices = devices;
+            menu_sounds = sounds;
         }
         if quit {
             shared.flush();
