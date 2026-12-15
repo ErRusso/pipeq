@@ -4,7 +4,7 @@ use crate::autoeq_ui;
 use crate::autostart;
 use crate::config::{Band, Kind, MAX_BANDS, Profile};
 use crate::crossfeed::Crossfeed;
-use crate::effects::{Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
+use crate::effects::{AutoLevel, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins};
 use crate::graph::{self, Area};
 use crate::import;
 use crate::preset;
@@ -163,6 +163,10 @@ fn effects_list() -> Vec<Effect> {
         effect!("Noise gate", "Quieten the room between words", gate: Gate, [
             param!("Threshold (dB)", (-80.0, 0.0, 1.0, 0), gate, threshold),
             param!("Gain when closed (dB)", (-60.0, 0.0, 1.0, 0), gate, reduction)
+        ]),
+        effect!("Auto level", "Keep your voice at the same loudness when you move closer or further", autolevel: AutoLevel, [
+            param!("Target loudness (LUFS)", (-40.0, -10.0, 1.0, 0), autolevel, target),
+            param!("Maximum boost (dB)", (0.0, 36.0, 1.0, 0), autolevel, max_gain)
         ]),
         effect!("Compressor", "Even out loud and quiet speech", compressor: Compressor, [
             param!("Threshold (dB)", (-60.0, 0.0, 1.0, 0), compressor, threshold),

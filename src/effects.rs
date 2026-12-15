@@ -40,6 +40,16 @@ pub struct Gate {
     pub reduction: f64,
 }
 
+/// Keeps your voice at one loudness when you lean in or away.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoLevel {
+    /// Loudness to aim for, LUFS.
+    pub target: f64,
+    /// Most gain it may add, dB.
+    pub max_gain: f64,
+}
+
 /// Evens out loud and quiet speech.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +80,15 @@ impl Default for Gate {
         Self {
             threshold: -42.0,
             reduction: -12.0,
+        }
+    }
+}
+
+impl Default for AutoLevel {
+    fn default() -> Self {
+        Self {
+            target: -23.0,
+            max_gain: 18.0,
         }
     }
 }
@@ -108,6 +127,14 @@ impl Gate {
         let d = Self::default();
         limit(&mut self.threshold, -80.0, 0.0, d.threshold);
         limit(&mut self.reduction, -60.0, 0.0, d.reduction);
+    }
+}
+
+impl AutoLevel {
+    pub fn normalize(&mut self) {
+        let d = Self::default();
+        limit(&mut self.target, -40.0, -10.0, d.target);
+        limit(&mut self.max_gain, 0.0, 36.0, d.max_gain);
     }
 }
 
@@ -202,6 +229,7 @@ fn stage(
 /// The enabled effects, in processing order.
 pub fn stages(
     gate: Option<Gate>,
+    autolevel: Option<AutoLevel>,
     compressor: Option<Compressor>,
     deesser: Option<DeEsser>,
     limiter: Option<Limiter>,
@@ -212,6 +240,15 @@ pub fn stages(
             "gate_mono",
             &[("at", 5.0), ("rt", 250.0), ("hold", 150.0)],
             vec![("gt", linear(g.threshold)), ("gr", linear(g.reduction))],
+        )
+    });
+    // After the gate, so the room between words is not lifted. `max_on` caps the lift.
+    let autolevel = autolevel.map(|a| {
+        stage(
+            "level",
+            "autogain_mono",
+            &[("max_on", 1.0), ("silence", -60.0)],
+            vec![("level", a.target as f32), ("max_amp", a.max_gain as f32)],
         )
     });
     let compressor = compressor.map(|c| {
@@ -243,7 +280,7 @@ pub fn stages(
             vec![("th", linear(l.ceiling))],
         )
     });
-    [gate, compressor, deesser, limiter]
+    [gate, autolevel, compressor, deesser, limiter]
         .into_iter()
         .flatten()
         .collect()

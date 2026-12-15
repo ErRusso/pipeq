@@ -2,7 +2,7 @@
 //! into the device node itself (`audioconvert.filter-graph`). No virtual
 //! sinks, no moved streams, the default device is never touched.
 
-use crate::config::Graph;
+use crate::config::{Graph, MAX_PARTS};
 use crate::spectrum::{Analyzer, BANDS};
 use anyhow::{Result, anyhow};
 use pipewire as pw;
@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const GRAPH_KEY: &str = "audioconvert.filter-graph.0";
+const GRAPH_KEY: &str = "audioconvert.filter-graph";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -187,11 +187,18 @@ impl State {
     }
 }
 
-fn set_graph(proxy: &pw::node::Node, graph: &str) -> Result<()> {
-    set_params(
-        proxy,
-        vec![Value::String(GRAPH_KEY.into()), Value::String(graph.into())],
-    )
+/// Sets every graph slot, empty ones included, so a shorter graph leaves
+/// nothing of the longer one behind.
+fn set_graph(proxy: &pw::node::Node, parts: &[String]) -> Result<()> {
+    let params = (0..MAX_PARTS)
+        .flat_map(|i| {
+            [
+                Value::String(format!("{GRAPH_KEY}.{i}")),
+                Value::String(parts.get(i).cloned().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    set_params(proxy, params)
 }
 
 /// `params` alternates names and values.
@@ -232,13 +239,16 @@ fn sync(node: &mut Node, desired: &Desired) {
                         });
                     set_params(&node.proxy, changed.collect())
                 }
-                _ => set_graph(&node.proxy, &graph.text),
+                _ if !graph.fits() => Err(anyhow!(
+                    "the sound is too long for PipeWire: use fewer bands or effects"
+                )),
+                _ => set_graph(&node.proxy, &graph.parts),
             };
             sent.map(|()| node.applied = Some(graph.clone()))
         }
         // Explicitly flat: also clears a graph left by a killed instance.
-        Some(None) => set_graph(&node.proxy, "").map(|()| node.applied = None),
-        None if node.applied.is_some() => set_graph(&node.proxy, "").map(|()| node.applied = None),
+        Some(None) => set_graph(&node.proxy, &[]).map(|()| node.applied = None),
+        None if node.applied.is_some() => set_graph(&node.proxy, &[]).map(|()| node.applied = None),
         _ => Ok(()),
     };
     if let Err(e) = result {

@@ -2,23 +2,49 @@
 
 use crate::convolver::{self, Convolver};
 use crate::crossfeed::{self, Crossfeed};
-use crate::effects::{self, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins, Stage};
+use crate::effects::{
+    self, AutoLevel, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins, Stage,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const MAX_BANDS: usize = 32;
+pub const MAX_BANDS: usize = 10;
+/// PipeWire copies each `audioconvert.filter-graph.N` value into 511 bytes
+/// and loads graphs `.0` to `.6`, so a longer chain is split over several.
+pub const MAX_PART: usize = 500;
+pub const MAX_PARTS: usize = 7;
 pub const MAX_BASS_BOOST: f64 = 12.0;
 
 /// A loadable filter graph, with what is needed to retune it in place.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Graph {
-    /// The `filter.graph` description.
-    pub text: String,
+    /// The `filter.graph` descriptions, run one after the other. PipeWire
+    /// keeps at most `MAX_PART` bytes per description and `MAX_PARTS` of them.
+    pub parts: Vec<String>,
     /// Filter types in order; equal shapes differ only in `controls`.
     pub shape: Vec<String>,
     pub controls: Vec<(String, f32)>,
+}
+
+impl Graph {
+    /// All descriptions in one string, for tests.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.parts.join(" ")
+    }
+
+    pub fn fits(&self) -> bool {
+        self.parts.len() <= MAX_PARTS && self.parts.iter().all(|p| p.len() <= MAX_PART)
+    }
+}
+
+/// A number as short as possible: `250`, `-2.5`, `0.007943`.
+fn num(v: f64) -> String {
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -113,6 +139,7 @@ pub struct Profile {
     /// Effects, off when absent.
     pub denoise: Option<Denoise>,
     pub gate: Option<Gate>,
+    pub autolevel: Option<AutoLevel>,
     pub compressor: Option<Compressor>,
     pub deesser: Option<DeEsser>,
     pub limiter: Option<Limiter>,
@@ -132,6 +159,7 @@ impl Default for Profile {
             convolver: None,
             denoise: None,
             gate: None,
+            autolevel: None,
             compressor: None,
             deesser: None,
             limiter: None,
@@ -158,6 +186,7 @@ impl Profile {
         self.convolver.iter_mut().for_each(Convolver::normalize);
         self.denoise.iter_mut().for_each(Denoise::normalize);
         self.gate.iter_mut().for_each(Gate::normalize);
+        self.autolevel.iter_mut().for_each(AutoLevel::normalize);
         self.compressor.iter_mut().for_each(Compressor::normalize);
         self.deesser.iter_mut().for_each(DeEsser::normalize);
         self.limiter.iter_mut().for_each(Limiter::normalize);
@@ -236,7 +265,7 @@ impl Profile {
             chain.node(name, &b);
         }
         if plugins.lsp {
-            for s in effects::stages(p.gate, p.compressor, p.deesser, p.limiter) {
+            for s in effects::stages(p.gate, p.autolevel, p.compressor, p.deesser, p.limiter) {
                 chain.effect(s);
             }
         }
@@ -269,11 +298,12 @@ impl Profile {
         }
         shape.extend(cross.shape.iter().map(|s| s.to_string()));
         controls.extend(cross.controls);
+        // The two channels are cross-linked, so this graph cannot be split.
         Graph {
-            text: format!(
+            parts: vec![format!(
                 "{{ nodes = [ {nodes}{} ] links = [ {links}{}] inputs = [ \"pre_l:In\" \"pre_r:In\" ] outputs = [ \"{}\" \"{}\" ] }}",
                 cross.nodes, cross.links, cross.outputs[0], cross.outputs[1]
-            ),
+            )],
             shape,
             controls,
         }
@@ -290,15 +320,35 @@ struct Chain {
     last: (String, &'static str),
     shape: Vec<String>,
     controls: Vec<(String, f32)>,
+    /// Each node on its own, to split the chain into parts.
+    items: Vec<Item>,
+    /// Where in `nodes` the last item ended.
+    mark: usize,
+}
+
+struct Item {
+    text: String,
+    name: String,
+    input: String,
+    output: &'static str,
 }
 
 impl Chain {
     fn new(preamp: f64, suffix: &'static str) -> Self {
+        let text = format!(
+            "{{ type = builtin name = pre{suffix} label = bq_highshelf control = {{ Freq = 0 Q = 1 Gain = {} }} }}",
+            num(preamp)
+        );
         Self {
             suffix,
-            nodes: format!(
-                "{{ type = builtin name = pre{suffix} label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {preamp:.3} }} }}"
-            ),
+            mark: text.len(),
+            items: vec![Item {
+                text: text.clone(),
+                name: format!("pre{suffix}"),
+                input: "In".into(),
+                output: "Out",
+            }],
+            nodes: text,
             links: String::new(),
             last: (format!("pre{suffix}"), "Out"),
             shape: Vec::new(),
@@ -306,11 +356,19 @@ impl Chain {
         }
     }
 
+    /// Links the node pushed since the last call to the one before it.
     fn link(&mut self, name: &str, input: &str, output: &'static str) {
         let (from, port) = &self.last;
         self.links.push_str(&format!(
             "{{ output = \"{from}:{port}\" input = \"{name}:{input}\" }} "
         ));
+        self.items.push(Item {
+            text: self.nodes[self.mark..].trim().to_string(),
+            name: name.to_string(),
+            input: input.to_string(),
+            output,
+        });
+        self.mark = self.nodes.len();
         self.last = (name.to_string(), output);
     }
 
@@ -320,11 +378,11 @@ impl Chain {
 
     fn node(&mut self, name: &str, b: &Band) {
         self.nodes.push_str(&format!(
-            " {{ type = builtin name = {name} label = {} control = {{ Freq = {:.3} Q = {:.3} Gain = {:.3} }} }}",
+            " {{ type = builtin name = {name} label = {} control = {{ Freq = {} Q = {} Gain = {} }} }}",
             b.kind.builtin(),
-            b.freq,
-            b.q,
-            b.gain
+            num(b.freq),
+            num(b.q),
+            num(b.gain)
         ));
         self.link(name, "In", "Out");
         self.shape.push(b.kind.builtin().to_string());
@@ -339,11 +397,14 @@ impl Chain {
     /// shape: it cannot change without loading the graph again.
     fn convolver(&mut self, c: &Convolver) {
         self.nodes.push_str(&format!(
-            " {{ type = builtin name = conv label = convolver config = {{ filename = {} channel = 0 }} }} {{ type = builtin name = cgain label = bq_highshelf control = {{ Freq = 0.0 Q = 1.0 Gain = {:.3} }} }}",
+            " {{ type = builtin name = conv label = convolver config = {{ filename = {} channel = 0 }} }}",
             convolver::quote(&c.path.to_string_lossy()),
-            c.gain
         ));
         self.link("conv", "In", "Out");
+        self.nodes.push_str(&format!(
+            " {{ type = builtin name = cgain label = bq_highshelf control = {{ Freq = 0 Q = 1 Gain = {} }} }}",
+            num(c.gain)
+        ));
         self.link("cgain", "In", "Out");
         self.shape
             .push(format!("convolver:{}", c.path.to_string_lossy()));
@@ -356,7 +417,7 @@ impl Chain {
             .fixed
             .iter()
             .chain(&s.controls)
-            .map(|(port, value)| format!("\"{port}\" = {value:.6} "))
+            .map(|(port, value)| format!("\"{port}\" = {} ", num(f64::from(*value))))
             .collect();
         self.nodes.push_str(&format!(
             " {{ {} name = {} control = {{ {values}}} }}",
@@ -369,9 +430,44 @@ impl Chain {
         }
     }
 
+    /// Packs the nodes, in order, into parts of at most `MAX_PART` bytes.
+    /// A link never crosses two parts: PipeWire runs the parts in series.
     fn finish(self) -> Graph {
+        let text = |nodes: &str, links: &str| {
+            if links.is_empty() {
+                format!("{{ nodes = [ {nodes} ] }}")
+            } else {
+                format!("{{ nodes = [ {nodes} ] links = [ {links} ] }}")
+            }
+        };
+        let (mut parts, mut nodes, mut links) = (Vec::new(), String::new(), String::new());
+        let mut prev: Option<(&str, &str)> = None;
+        for item in &self.items {
+            let link = prev.map_or(String::new(), |(name, port)| {
+                format!(
+                    "{{ output = \"{name}:{port}\" input = \"{}:{}\" }}",
+                    item.name, item.input
+                )
+            });
+            let join = |a: &str, b: &str| {
+                if a.is_empty() || b.is_empty() {
+                    format!("{a}{b}")
+                } else {
+                    format!("{a} {b}")
+                }
+            };
+            let (n, l) = (join(&nodes, &item.text), join(&links, &link));
+            if !nodes.is_empty() && text(&n, &l).len() > MAX_PART {
+                parts.push(text(&nodes, &links));
+                (nodes, links) = (item.text.clone(), String::new());
+            } else {
+                (nodes, links) = (n, l);
+            }
+            prev = Some((&item.name, item.output));
+        }
+        parts.push(text(&nodes, &links));
         Graph {
-            text: format!("{{ nodes = [ {} ] links = [ {}] }}", self.nodes, self.links),
+            parts,
             shape: self.shape,
             controls: self.controls,
         }
@@ -446,6 +542,47 @@ pub fn path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    /// Node names in the order they run, over all parts.
+    fn order(g: &Graph) -> Vec<String> {
+        g.text()
+            .split(" name = ")
+            .skip(1)
+            .map(|t| t.split(' ').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn long_chains_split_into_parts_that_fit() {
+        let mut p = Profile::default();
+        p.studio();
+        p.bands = vec![Band::default(); MAX_BANDS];
+        p.bass_boost = Some(6.0);
+        p.loudness = Some(50.0);
+        p.autolevel = Some(AutoLevel::default());
+        let g = p.graph(ALL);
+        assert!(g.parts.len() > 1);
+        let sizes: Vec<_> = g.parts.iter().map(String::len).collect();
+        assert!(g.fits(), "{sizes:?}");
+        for part in &g.parts {
+            // Each link joins two nodes of the same part.
+            for link in part.split("output = \"").skip(1) {
+                let from = link.split(':').next().unwrap();
+                let to = link
+                    .split("input = \"")
+                    .nth(1)
+                    .unwrap()
+                    .split(':')
+                    .next()
+                    .unwrap();
+                assert!(part.contains(&format!("name = {from} ")));
+                assert!(part.contains(&format!("name = {to} ")));
+            }
+        }
+        let names = order(&g);
+        assert_eq!(names.iter().filter(|n| *n == "pre").count(), 1);
+        assert_eq!(names.len(), 1 + MAX_BANDS + 3 + 1 + 5);
+    }
+
     use super::*;
 
     const ALL: Plugins = Plugins {
@@ -460,8 +597,10 @@ mod tests {
             bands: vec![Band::default(), Band::default()],
             ..Default::default()
         };
-        let g = p.graph(ALL).text;
-        assert!(g.contains("name = pre label = bq_highshelf") && g.contains("Gain = -4.000"));
+        let graph = p.graph(ALL);
+        let g = graph.text();
+        assert!(g.contains("name = pre label = bq_highshelf") && g.contains("Gain = -4 "));
+        assert_eq!(order(&graph), ["pre", "b0", "b1"]);
         assert!(g.contains("output = \"pre:Out\" input = \"b0:In\""));
         assert!(g.contains("output = \"b0:Out\" input = \"b1:In\""));
     }
@@ -500,18 +639,15 @@ mod tests {
     #[test]
     fn convolver_sits_between_preamp_and_bands() {
         let g = with_ir("/ir/room \"A\".wav", -3.0).graph(ALL);
-        assert!(g.text.contains(
+        assert!(g.text().contains(
             "name = conv label = convolver config = { filename = \"/ir/room \\\"A\\\".wav\" channel = 0 }"
         ));
-        assert!(g.text.contains("output = \"pre:Out\" input = \"conv:In\""));
+        assert_eq!(order(&g), ["pre", "conv", "cgain", "b0"]);
         assert!(
-            g.text
-                .contains("output = \"conv:Out\" input = \"cgain:In\"")
+            g.text().contains(
+                "name = cgain label = bq_highshelf control = { Freq = 0 Q = 1 Gain = -3 }"
+            )
         );
-        assert!(g.text.contains("output = \"cgain:Out\" input = \"b0:In\""));
-        assert!(g.text.contains(
-            "name = cgain label = bq_highshelf control = { Freq = 0.0 Q = 1.0 Gain = -3.000 }"
-        ));
         assert!(g.controls.contains(&("cgain:Gain".into(), -3.0)));
     }
 
@@ -521,7 +657,7 @@ mod tests {
         let louder = with_ir("/ir/a.wav", 4.0).graph(ALL);
         let other = with_ir("/ir/b.wav", 0.0).graph(ALL);
         assert_eq!(a.shape, louder.shape);
-        assert_ne!(a.text, louder.text);
+        assert_ne!(a.text(), louder.text());
         assert_ne!(a.shape, other.shape);
         let mut off = with_ir("/ir/a.wav", 0.0);
         off.convolver = None;
@@ -532,10 +668,10 @@ mod tests {
     fn unchecked_or_bad_file_leaves_the_convolver_out() {
         let mut p = with_ir("/ir/a.wav", 0.0);
         p.convolver.as_mut().unwrap().path = PathBuf::new();
-        assert!(!p.graph(ALL).text.contains("convolver"));
+        assert!(!p.graph(ALL).text().contains("convolver"));
         p.convolver.as_mut().unwrap().path = "/nonexistent/pipeq-test.wav".into();
         let g = p.graph(ALL);
-        assert!(!g.text.contains("convolver") && g.text.contains("b0"));
+        assert!(!g.text().contains("convolver") && g.text().contains("b0"));
     }
 
     #[test]
@@ -560,14 +696,10 @@ mod tests {
         p.bass_boost = Some(6.0);
         p.loudness = Some(50.0);
         let g = p.graph(ALL);
-        assert!(g.text.contains("name = bass label = bq_lowshelf"));
-        assert!(g.text.contains("name = loud_lo label = bq_lowshelf"));
-        assert!(g.text.contains("name = loud_hi label = bq_highshelf"));
-        assert!(g.text.contains("output = \"b0:Out\" input = \"bass:In\""));
-        assert!(
-            g.text
-                .contains("output = \"bass:Out\" input = \"loud_lo:In\"")
-        );
+        assert!(g.text().contains("name = bass label = bq_lowshelf"));
+        assert!(g.text().contains("name = loud_lo label = bq_lowshelf"));
+        assert!(g.text().contains("name = loud_hi label = bq_highshelf"));
+        assert_eq!(order(&g), ["pre", "b0", "bass", "loud_lo", "loud_hi"]);
         assert!(g.controls.contains(&("bass:Gain".into(), 6.0)));
         assert!(g.controls.contains(&("loud_lo:Gain".into(), 4.0)));
         assert!(g.controls.contains(&("loud_hi:Gain".into(), 2.5)));
@@ -587,7 +719,10 @@ mod tests {
         p.bass_boost = Some(99.0);
         p.normalize();
         assert_eq!((p.bands.len(), p.bass_boost), (MAX_BANDS, Some(12.0)));
-        assert_eq!(p.graph(ALL).text.matches("name = b").count(), MAX_BANDS + 1);
+        assert_eq!(
+            p.graph(ALL).text().matches("name = b").count(),
+            MAX_BANDS + 1
+        );
     }
 
     #[test]
@@ -595,23 +730,16 @@ mod tests {
         let mut p = Profile::default();
         p.studio();
         let g = p.graph(ALL);
-        assert!(
-            g.text
-                .contains("output = \"pre:Out\" input = \"denoise:Input\"")
+        assert_eq!(
+            order(&g),
+            [
+                "pre", "denoise", "b0", "b1", "b2", "b3", "b4", "gate", "comp", "deess", "limit"
+            ]
         );
-        assert!(
-            g.text
-                .contains("output = \"denoise:Output\" input = \"b0:In\"")
-        );
-        assert!(g.text.contains("output = \"b4:Out\" input = \"gate:in\""));
-        assert!(g.text.contains("output = \"gate:out\" input = \"comp:in\""));
-        assert!(
-            g.text
-                .contains("output = \"deess:out\" input = \"limit:in\"")
-        );
+        assert!(g.fits());
         assert!(g.controls.iter().any(|c| c.0 == "comp:mk" && c.1 > 1.5));
         // Without the plugins the EQ still loads.
-        assert!(!p.graph(Plugins::default()).text.contains("lv2"));
+        assert!(!p.graph(Plugins::default()).text().contains("lv2"));
         p.gate = None;
         assert_ne!(p.graph(ALL).shape, g.shape);
     }
@@ -624,36 +752,36 @@ mod tests {
             ..Default::default()
         };
         let mono = p.graph(ALL);
-        assert!(!mono.text.contains("inputs"));
+        assert!(!mono.text().contains("inputs"));
         p.crossfeed = Some(Crossfeed::default());
         let g = p.graph(ALL);
         // The EQ runs per channel, then each side mixes in the other one.
-        assert!(g.text.contains("name = pre_l") && g.text.contains("name = b0_r"));
-        assert!(g.text.contains("inputs = [ \"pre_l:In\" \"pre_r:In\" ]"));
+        assert!(g.text().contains("name = pre_l") && g.text().contains("name = b0_r"));
+        assert!(g.text().contains("inputs = [ \"pre_l:In\" \"pre_r:In\" ]"));
         assert!(
-            g.text
+            g.text()
                 .contains("outputs = [ \"cf_mix_l:Out\" \"cf_mix_r:Out\" ]")
         );
         assert!(
-            g.text
+            g.text()
                 .contains("output = \"b0_r:Out\" input = \"cf_lp_l:In\"")
         );
         assert!(
-            g.text
+            g.text()
                 .contains("output = \"cf_dl_l:Out\" input = \"cf_mix_l:In 2\"")
         );
         assert!(
-            g.text
+            g.text()
                 .contains("output = \"b0_l:Out\" input = \"cf_mix_l:In 1\"")
         );
         // Every control names a node of the graph.
         for (name, _) in &g.controls {
             let node = name.split(':').next().unwrap();
-            assert!(g.text.contains(&format!("name = {node} ")), "{name}");
+            assert!(g.text().contains(&format!("name = {node} ")), "{name}");
         }
         // Mic effects need mono plugins, so they are left out.
         p.gate = Some(Gate::default());
-        assert!(!p.graph(ALL).text.contains("lv2"));
+        assert!(!p.graph(ALL).text().contains("lv2"));
     }
 
     #[test]
@@ -702,6 +830,21 @@ mod tests {
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(text.contains("[devices.\"alsa_output.x\".crossfeed]"));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn auto_level_sits_between_gate_and_compressor() {
+        let mut p = Profile::default();
+        p.studio();
+        p.autolevel = Some(AutoLevel::default());
+        let g = p.graph(ALL);
+        let names = order(&g);
+        let at = names.iter().position(|n| n == "level").unwrap();
+        assert_eq!(
+            (names[at - 1].as_str(), names[at + 1].as_str()),
+            ("gate", "comp")
+        );
+        assert!(g.controls.iter().any(|(n, _)| n == "level:level"));
     }
 
     #[test]

@@ -24,12 +24,12 @@ hardware and other routing tools, such as
 - One profile per device, applied when it appears and again after PipeWire restarts.
 - A response graph you edit directly: drag a point for frequency and gain, scroll
   on it for width, double-click to add a band, right-click to remove it.
-- Peak, low shelf, high shelf, low pass and high pass filters, up to 32 bands,
+- Peak, low shelf, high shelf, low pass and high pass filters, up to 10 bands,
   with a preamp.
 - Output sliders for bass boost (a low shelf at 80 Hz, up to 12 dB) and loudness
   (a gentle low and high shelf, for quiet listening). They are extra filters, so
   they use no band slots, and the graph shows them.
-- Microphone effects: noise removal, noise gate, compressor, de-esser and
+- Microphone effects: noise removal, noise gate, auto level, compressor, de-esser and
   limiter, and a one-click "Studio sound" preset. Noise removal needs
   [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
   (Arch: `noise-suppression-for-voice`), the others the
@@ -164,7 +164,7 @@ ratio = 3.0
 makeup = 4.0        # dB
 ```
 
-The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `deesser` (`threshold`,
+The others are `denoise` (`vad`, %), `gate` (`threshold`, `reduction`), `autolevel` (`target` LUFS, `max_gain` dB), `deesser` (`threshold`,
 `freq`) and `limiter` (`ceiling`).
 
 The convolver is an optional table in an output's profile. `path` must be
