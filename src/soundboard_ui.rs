@@ -6,6 +6,9 @@ use adw::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// Name, file, and the keys text if the sound has a shortcut.
+type Shown = (String, std::path::PathBuf, Option<String>);
+
 pub struct Page {
     shared: Shared,
     toasts: adw::ToastOverlay,
@@ -13,9 +16,10 @@ pub struct Page {
     to_mic: adw::SwitchRow,
     list: adw::PreferencesGroup,
     rows: RefCell<Vec<gtk::Widget>>,
-    /// Names and files of the rows; they are rebuilt only when these change,
-    /// so that typing and dragging are not interrupted.
-    shown: RefCell<Option<Vec<(String, std::path::PathBuf)>>>,
+    edit_keys: gtk::Button,
+    /// What the rows show, apart from volume; they are rebuilt only when it
+    /// changes, so that typing and dragging are not interrupted.
+    shown: RefCell<Option<Vec<Shown>>>,
     /// Set while widgets are filled from the config, so that is not an edit.
     loading: Cell<bool>,
 }
@@ -50,7 +54,12 @@ impl Page {
             .label("Stop all")
             .css_classes(["flat"])
             .build();
+        let edit_keys = gtk::Button::builder()
+            .label("Edit shortcuts…")
+            .css_classes(["flat"])
+            .build();
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.append(&edit_keys);
         buttons.append(&stop);
         buttons.append(&add);
         let list = adw::PreferencesGroup::builder()
@@ -65,6 +74,7 @@ impl Page {
             root,
             to_mic,
             list,
+            edit_keys,
             rows: Default::default(),
             shown: Default::default(),
             loading: Cell::new(false),
@@ -78,6 +88,9 @@ impl Page {
                 page.shared.edit(|c| c.soundboard.to_mic = on);
             }
         });
+        let shared = page.shared.clone();
+        page.edit_keys
+            .connect_clicked(move |_| shared.configure_shortcuts());
         let shared = page.shared.clone();
         stop.connect_clicked(move |_| shared.stop_sounds());
         let weak = Rc::downgrade(&page);
@@ -95,15 +108,27 @@ impl Page {
         self.loading.set(true);
         self.to_mic.set_active(board.to_mic);
         self.loading.set(false);
-        let now: Vec<_> = board
+        self.edit_keys.set_visible(
+            self.shared.can_configure_shortcuts()
+                && board.sounds.iter().any(|s| s.shortcut.is_some()),
+        );
+        let now: Vec<Shown> = board
             .sounds
             .iter()
-            .map(|s| (s.name.clone(), s.path.clone()))
+            .map(|s| (s.name.clone(), s.path.clone(), self.keys_text(s)))
             .collect();
         if self.shown.borrow().as_ref() != Some(&now) {
             self.rebuild(&board);
             self.shown.replace(Some(now));
         }
+    }
+
+    fn keys_text(&self, sound: &Sound) -> Option<String> {
+        let id = sound.shortcut.as_deref()?;
+        Some(match self.shared.shortcut_keys(id) {
+            Some(text) => readable(&text),
+            None => "No key".into(),
+        })
     }
 
     /// Rebuilds after an edit made by a row, once its handler has returned.
@@ -177,6 +202,29 @@ impl Page {
         });
         row.add_suffix(&volume);
 
+        if self.shared.has_shortcuts() {
+            if let Some(text) = self.keys_text(sound) {
+                let label = gtk::Label::new(Some(&text));
+                label.add_css_class("dim-label");
+                row.add_suffix(&label);
+            }
+            let key = gtk::ToggleButton::builder()
+                .icon_name("input-keyboard-symbolic")
+                .tooltip_text("Global keyboard shortcut")
+                .active(sound.shortcut.is_some())
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            key.update_property(&[gtk::accessible::Property::Label("Keyboard shortcut")]);
+            let (weak, name) = (Rc::downgrade(self), sound.name.clone());
+            key.connect_toggled(move |key| {
+                let Some(page) = weak.upgrade() else { return };
+                page.shared.set_shortcut(&name, key.is_active());
+                page.refresh_later();
+            });
+            row.add_suffix(&key);
+        }
+
         let remove = icon_button("user-trash-symbolic", "Remove from the soundboard");
         let (weak, name) = (Rc::downgrade(self), sound.name.clone());
         remove.connect_clicked(move |_| {
@@ -241,4 +289,18 @@ impl Page {
     fn toast(&self, message: &str) {
         self.toasts.add_toast(adw::Toast::new(message));
     }
+}
+
+/// GNOME writes keys as `Press <Control><Alt>1`; show them as `Ctrl+Alt+1`.
+/// Other text is left as it is.
+fn readable(text: &str) -> String {
+    text.split(' ')
+        .map(|word| match gtk::accelerator_parse(word) {
+            Some((key, mods)) if word.starts_with('<') => {
+                gtk::accelerator_get_label(key, mods).to_string()
+            }
+            _ => word.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

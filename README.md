@@ -118,7 +118,13 @@ pipeq stop                              # stop all sounds
 ### Soundboard
 
 Add files on the **Soundboard** tab, or with `pipeq sound add`. WAV, FLAC, OGG
-and MP3 work (whatever your `libsndfile` reads). For a hotkey, bind a key to
+and MP3 work (whatever your `libsndfile` reads).
+
+For a global shortcut, click the keyboard button on a sound. Your desktop then
+asks which keys to use. The shortcut works while another app has focus, as long
+as PipeQ runs. **Edit shortcuts…** changes the keys, and one of them can stop
+all sounds. This needs a desktop whose portal offers GlobalShortcuts, such as a
+recent GNOME. On other desktops the button is not there: bind a key to
 `pipeq play <name>` in your desktop's keyboard settings.
 
 A sound plays to your default output. While "Others hear the sounds" is on,
@@ -133,6 +139,7 @@ to_mic = true
 name = "horn"
 path = "/home/me/sounds/horn.wav"
 volume = 100.0   # %, 0 to 150
+# shortcut = "..."  # set by the keyboard button; your desktop keeps the keys
 ```
 
 Limits:

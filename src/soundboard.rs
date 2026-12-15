@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -14,6 +15,8 @@ const LOCAL_PREFIX: &str = "pipeq-sound-";
 /// Clips that may play at once; a held hotkey must not pile them up.
 const MAX_PLAYING: usize = 8;
 pub const MAX_VOLUME: f64 = 150.0;
+/// Shortcut id of "Stop all".
+pub const STOP_ID: &str = "stop";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sound {
@@ -22,6 +25,10 @@ pub struct Sound {
     /// Percent.
     #[serde(default = "full")]
     pub volume: f64,
+    /// Id of its global shortcut, if it has one; the desktop keeps the keys
+    /// under it, so it stays when the sound is renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
 }
 
 fn full() -> f64 {
@@ -51,7 +58,13 @@ impl Soundboard {
     }
 
     pub fn normalize(&mut self) {
+        let mut ids = HashSet::from([STOP_ID.to_string()]);
         for s in &mut self.sounds {
+            // Two sounds cannot share an id.
+            s.shortcut = s
+                .shortcut
+                .take()
+                .filter(|id| !id.is_empty() && ids.insert(id.clone()));
             s.volume = if s.volume.is_finite() {
                 s.volume.clamp(0.0, MAX_VOLUME)
             } else {
@@ -62,6 +75,20 @@ impl Soundboard {
 
     pub fn find(&self, name: &str) -> Option<&Sound> {
         self.sounds.iter().find(|s| s.name == name)
+    }
+
+    /// The global shortcuts to bind: one per sound that asks for it, and one
+    /// to stop them when any does.
+    pub fn bindings(&self) -> Vec<(String, String)> {
+        let mut list: Vec<_> = self
+            .sounds
+            .iter()
+            .filter_map(|s| Some((s.shortcut.clone()?, format!("Play {}", s.name))))
+            .collect();
+        if !list.is_empty() {
+            list.push((STOP_ID.into(), "Stop all sounds".into()));
+        }
+        list
     }
 
     /// `wanted`, or with a number added if a sound already has that name.
@@ -90,6 +117,7 @@ impl Soundboard {
             name: name.clone(),
             path,
             volume: full(),
+            shortcut: None,
         });
         name
     }
@@ -172,6 +200,20 @@ mod tests {
         assert_eq!(b.add("/b/horn.ogg".into(), None), "horn 2");
         assert_eq!(b.add("/c/x.wav".into(), Some("horn")), "horn 3");
         assert_eq!(b.free_name("  "), "Sound");
+    }
+
+    #[test]
+    fn shortcuts_follow_the_sounds() {
+        let mut b = Soundboard::default();
+        b.add("/a.wav".into(), None);
+        b.add("/b.wav".into(), None);
+        assert!(b.bindings().is_empty());
+        b.sounds[0].shortcut = Some("x".into());
+        b.sounds[1].shortcut = Some("x".into());
+        b.normalize();
+        assert_eq!(b.sounds[1].shortcut, None);
+        let ids: Vec<_> = b.bindings().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["x", STOP_ID]);
     }
 
     #[test]

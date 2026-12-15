@@ -11,6 +11,7 @@ mod effects;
 mod graph;
 mod import;
 mod preset;
+mod shortcuts;
 mod soundboard;
 mod soundboard_ui;
 mod spectrum;
@@ -422,6 +423,7 @@ fn start(
         .map_err(|e| eprintln!("pipeq: no tray icon: {e}"))
         .ok();
     let shared = Shared::new(config);
+    shared.start_shortcuts(APP_ID);
     slot.replace(Some(Running {
         shared: shared.clone(),
         window: None,
@@ -481,6 +483,7 @@ fn start(
         stale |= shared.reload();
         stale |= shared.poll_devices();
         stale |= shared.convolver_checked();
+        stale |= shared.sync_shortcuts();
         if stale {
             let window = slot.borrow().as_ref().and_then(|r| r.window.clone());
             if let Some(w) = window {

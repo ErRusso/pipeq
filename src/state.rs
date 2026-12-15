@@ -2,7 +2,8 @@
 
 use crate::audio::{Audio, Device};
 use crate::config::{self, Config};
-use crate::soundboard::Players;
+use crate::shortcuts::Shortcuts;
+use crate::soundboard::{Players, STOP_ID};
 use crate::tray::TrayDevice;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,6 +19,8 @@ pub struct State {
     /// Impulse-response checks seen so far.
     checks: Cell<u64>,
     players: RefCell<Players>,
+    /// `None` before start-up and on desktops without the portal.
+    shortcuts: RefCell<Option<Shortcuts>>,
 }
 
 #[derive(Clone)]
@@ -40,6 +43,7 @@ impl Shared {
             seen: Cell::new(modified()),
             checks: Cell::new(0),
             players: Default::default(),
+            shortcuts: Default::default(),
         }))
     }
 
@@ -73,6 +77,96 @@ impl Shared {
 
     pub fn reap_sounds(&self) {
         self.0.players.borrow_mut().reap();
+    }
+
+    /// Connects the global shortcuts. The keys are handled at once, not on
+    /// the main loop's timer, so that a sound starts without delay.
+    pub fn start_shortcuts(&self, app_id: &str) {
+        let weak = Rc::downgrade(&self.0);
+        let shortcuts = Shortcuts::new(app_id, move |id| {
+            let Some(shared) = weak.upgrade().map(Shared) else {
+                return;
+            };
+            if id == STOP_ID {
+                shared.stop_sounds();
+                return;
+            }
+            let name = shared
+                .0
+                .config
+                .borrow()
+                .soundboard
+                .sounds
+                .iter()
+                .find(|s| s.shortcut.as_deref() == Some(id))
+                .map(|s| s.name.clone());
+            if let Some(name) = name
+                && let Err(e) = shared.play(&name)
+            {
+                eprintln!("pipeq: {e:#}");
+            }
+        });
+        self.0.shortcuts.replace(shortcuts);
+    }
+
+    /// Binds the shortcuts the config asks for. True if the window has to show
+    /// something new.
+    pub fn sync_shortcuts(&self) -> bool {
+        let guard = self.0.shortcuts.borrow();
+        let Some(shortcuts) = guard.as_ref() else {
+            return false;
+        };
+        // A sound whose dialog was cancelled has no shortcut.
+        let rejected = shortcuts.take_rejected();
+        if !rejected.is_empty() {
+            self.edit(|c| {
+                for s in &mut c.soundboard.sounds {
+                    if s.shortcut.as_ref().is_some_and(|id| rejected.contains(id)) {
+                        s.shortcut = None;
+                    }
+                }
+            });
+        }
+        shortcuts.set(self.0.config.borrow().soundboard.bindings());
+        shortcuts.take_changed() || !rejected.is_empty()
+    }
+
+    pub fn set_shortcut(&self, name: &str, on: bool) {
+        let id = on.then(|| {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            format!("sound-{:x}", now.unwrap_or_default().as_nanos())
+        });
+        if let (Some(id), Some(shortcuts)) = (&id, self.0.shortcuts.borrow().as_ref()) {
+            shortcuts.added(id);
+        }
+        self.edit(|c| {
+            if let Some(s) = c.soundboard.sounds.iter_mut().find(|s| s.name == name) {
+                s.shortcut = id;
+            }
+        });
+    }
+
+    pub fn has_shortcuts(&self) -> bool {
+        self.0.shortcuts.borrow().is_some()
+    }
+
+    /// The desktop's text for the keys of a shortcut.
+    pub fn shortcut_keys(&self, id: &str) -> Option<String> {
+        self.0.shortcuts.borrow().as_ref()?.keys(id)
+    }
+
+    pub fn can_configure_shortcuts(&self) -> bool {
+        self.0
+            .shortcuts
+            .borrow()
+            .as_ref()
+            .is_some_and(Shortcuts::can_configure)
+    }
+
+    pub fn configure_shortcuts(&self) {
+        if let Some(shortcuts) = self.0.shortcuts.borrow().as_ref() {
+            shortcuts.configure();
+        }
     }
 
     pub fn sound_names(&self) -> Vec<String> {
