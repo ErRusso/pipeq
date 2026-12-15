@@ -1,7 +1,7 @@
 //! StatusNotifierItem tray icon.
 
 use gtk::cairo::{Context, Error, Format, ImageSurface, LineCap};
-use ksni::menu::{CheckmarkItem, StandardItem};
+use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip};
 use std::sync::mpsc::Sender;
 
@@ -13,6 +13,9 @@ pub enum TrayEvent {
     Settings,
     OpenConfig,
     Autostart,
+    /// Play the sound of that name.
+    Play(String),
+    StopSounds,
     Quit,
 }
 
@@ -29,6 +32,7 @@ pub struct Tray {
     pub enabled: bool,
     pub devices: Vec<TrayDevice>,
     pub autostart: bool,
+    pub sounds: Vec<String>,
     pub events: Sender<TrayEvent>,
 }
 
@@ -131,6 +135,42 @@ impl ksni::Tray for Tray {
                     .into(),
                 );
             }
+        }
+        if !self.sounds.is_empty() {
+            let mut sounds: Vec<MenuItem<Self>> = self
+                .sounds
+                .iter()
+                .map(|name| {
+                    let play = name.clone();
+                    StandardItem {
+                        // A single underscore would mark a shortcut letter.
+                        label: name.replace('_', "__"),
+                        activate: Box::new(move |t: &mut Self| {
+                            send(t, TrayEvent::Play(play.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            sounds.push(MenuItem::Separator);
+            sounds.push(
+                StandardItem {
+                    label: "Stop all".into(),
+                    activate: Box::new(|t: &mut Self| send(t, TrayEvent::StopSounds)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            menu.push(MenuItem::Separator);
+            menu.push(
+                SubMenu {
+                    label: "Soundboard".into(),
+                    submenu: sounds,
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
         menu.push(MenuItem::Separator);
         menu.push(

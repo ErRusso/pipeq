@@ -34,6 +34,8 @@ hardware and other routing tools, such as
   [RNNoise's LADSPA plugin](https://github.com/werman/noise-suppression-for-voice)
   (Arch: `noise-suppression-for-voice`), the others the
   [LSP plugins](https://lsp-plug.in) in LV2 form (Arch: `lsp-plugins-lv2`).
+- Soundboard: play sound files from the window, the tray or a hotkey, for you
+  and for the people on a call.
 - Named presets: save a device's bands, preamp and effects under a name, load
   them onto any device, delete them, or share them as a TOML file.
 - AutoEq search: find a headphone model in the settings window (or with
@@ -107,7 +109,41 @@ pipeq preset delete <name>
 pipeq preset export <name> <file>       # write a preset file to share
 pipeq preset import <file> [name]       # store a shared preset file
 pipeq convolver <device> room.wav [dB]  # room correction; `off` removes it
+pipeq sound add horn.wav [name]         # put a sound on the soundboard
+pipeq sound list                        # also: sound remove <name>
+pipeq play <name>                       # play it; PipeQ must be running
+pipeq stop                              # stop all sounds
 ```
+
+### Soundboard
+
+Add files on the **Soundboard** tab, or with `pipeq sound add`. WAV, FLAC, OGG
+and MP3 work (whatever your `libsndfile` reads). For a hotkey, bind a key to
+`pipeq play <name>` in your desktop's keyboard settings.
+
+A sound plays to your default output. While "Others hear the sounds" is on,
+PipeQ also links it into every app that is recording one of your microphones.
+No virtual device is created, and you do not change any setting in the app.
+
+```toml
+[soundboard]
+to_mic = true
+
+[[soundboard.sounds]]
+name = "horn"
+path = "/home/me/sounds/horn.wav"
+volume = 100.0   # %, 0 to 150
+```
+
+Limits:
+
+- An app's own noise suppression (Discord's Krisp, for example) can remove or
+  muffle a sound. Switch it off if the others do not hear it.
+- An app that records a virtual source (such as EasyEffects) instead of the
+  microphone itself does not get the sounds.
+- The sounds do not pass through the microphone's EQ and effects.
+- Muting your mic inside the app should also mute the sounds. Muting it in
+  system settings does not, because the sounds do not go through the mic.
 
 Presets are TOML files in `~/.config/pipeq/presets/`, with the same keys as a
 device profile (`preamp`, `[[bands]]`, effect tables) but no label or switch.

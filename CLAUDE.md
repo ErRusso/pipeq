@@ -23,6 +23,8 @@ Running the app changes live audio, using the real `~/.config/pipeq/config.toml`
 
 The EQ is loaded into the hardware node itself by setting `audioconvert.filter-graph.0` in its Props. PipeQ never creates a sink, moves a stream or changes the default device. This is the point of the app: it must coexist with PipeDuck (a sibling ducking app that routes streams through its own virtual sink) while the user's default device stays the hardware.
 
+The soundboard keeps this rule: each clip is a `pw-play` child process (`soundboard.rs`), and `audio.rs` only adds links from it into apps' recording streams (those fed by a hardware source). Never add a virtual source for it.
+
 ## Data flow
 
 `config.toml` → `config::Config` → `Config::desired()` (per `node.name`: a `Graph`, or `None` for flat) → `audio::Audio` → device node.

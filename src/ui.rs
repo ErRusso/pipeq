@@ -8,6 +8,7 @@ use crate::effects::{AutoLevel, Compressor, DeEsser, Denoise, Gate, Limiter, Plu
 use crate::graph::{self, Area};
 use crate::import;
 use crate::preset;
+use crate::soundboard_ui;
 use crate::spectrum::{FLOOR_DB, FPS};
 use crate::state::Shared;
 use adw::prelude::*;
@@ -21,6 +22,7 @@ pub struct Window {
     master: gtk::Switch,
     off: adw::Banner,
     pages: [Rc<Page>; 2],
+    soundboard: Rc<soundboard_ui::Page>,
     /// Set while the master switch is filled from the config.
     loading: Cell<bool>,
     spectrum_running: Cell<bool>,
@@ -203,6 +205,13 @@ impl Window {
         ] {
             views.add_titled_with_icon(&page.stack, Some(title), title, icon);
         }
+        let soundboard = soundboard_ui::Page::new(shared.clone(), toasts.clone());
+        views.add_titled_with_icon(
+            &soundboard.root,
+            Some("Soundboard"),
+            "Soundboard",
+            "media-playback-start-symbolic",
+        );
 
         let master = gtk::Switch::builder()
             .valign(gtk::Align::Center)
@@ -255,6 +264,7 @@ impl Window {
             master,
             off,
             pages,
+            soundboard,
             loading: Cell::new(false),
             spectrum_running: Cell::new(false),
         });
@@ -335,6 +345,7 @@ impl Window {
         self.loading.set(false);
         self.off.set_revealed(!enabled);
         self.pages.iter().for_each(Page::refresh);
+        self.soundboard.refresh();
     }
 }
 

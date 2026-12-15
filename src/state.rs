@@ -2,6 +2,7 @@
 
 use crate::audio::{Audio, Device};
 use crate::config::{self, Config};
+use crate::soundboard::Players;
 use crate::tray::TrayDevice;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,6 +17,7 @@ pub struct State {
     seen: Cell<Option<SystemTime>>,
     /// Impulse-response checks seen so far.
     checks: Cell<u64>,
+    players: RefCell<Players>,
 }
 
 #[derive(Clone)]
@@ -29,7 +31,7 @@ fn modified() -> Option<SystemTime> {
 
 impl Shared {
     pub fn new(config: Config) -> Self {
-        let audio = Audio::start(config.desired());
+        let audio = Audio::start(config.desired(), true);
         Shared(Rc::new(State {
             config: RefCell::new(config),
             devices: Default::default(),
@@ -37,6 +39,7 @@ impl Shared {
             pending: Cell::new(None),
             seen: Cell::new(modified()),
             checks: Cell::new(0),
+            players: Default::default(),
         }))
     }
 
@@ -53,6 +56,33 @@ impl Shared {
 
     pub fn config(&self) -> Config {
         self.0.config.borrow().clone()
+    }
+
+    /// Plays the sound of that name.
+    pub fn play(&self, name: &str) -> anyhow::Result<()> {
+        let board = self.0.config.borrow().soundboard.clone();
+        let sound = board
+            .find(name)
+            .ok_or_else(|| anyhow::anyhow!("there is no sound called {name}"))?;
+        self.0.players.borrow_mut().play(sound, board.to_mic)
+    }
+
+    pub fn stop_sounds(&self) {
+        self.0.players.borrow_mut().stop();
+    }
+
+    pub fn reap_sounds(&self) {
+        self.0.players.borrow_mut().reap();
+    }
+
+    pub fn sound_names(&self) -> Vec<String> {
+        let config = self.0.config.borrow();
+        config
+            .soundboard
+            .sounds
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
     }
 
     pub fn edit(&self, change: impl FnOnce(&mut Config)) {

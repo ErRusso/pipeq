@@ -5,6 +5,7 @@ use crate::crossfeed::{self, Crossfeed};
 use crate::effects::{
     self, AutoLevel, Compressor, DeEsser, Denoise, Gate, Limiter, Plugins, Stage,
 };
+use crate::soundboard::Soundboard;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -479,6 +480,8 @@ impl Chain {
 pub struct Config {
     pub enabled: bool,
     pub devices: BTreeMap<String, Profile>,
+    #[serde(skip_serializing_if = "Soundboard::is_default")]
+    pub soundboard: Soundboard,
 }
 
 impl Default for Config {
@@ -486,6 +489,7 @@ impl Default for Config {
         Self {
             enabled: true,
             devices: BTreeMap::new(),
+            soundboard: Soundboard::default(),
         }
     }
 }
@@ -513,6 +517,7 @@ impl Config {
         let mut config: Config =
             toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
         config.devices.values_mut().for_each(Profile::normalize);
+        config.soundboard.normalize();
         Ok(config)
     }
 

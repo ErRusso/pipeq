@@ -3,6 +3,7 @@
 //! sinks, no moved streams, the default device is never touched.
 
 use crate::config::{Graph, MAX_PARTS};
+use crate::soundboard::{self, MIC_PREFIX};
 use crate::spectrum::{Analyzer, BANDS};
 use anyhow::{Result, anyhow};
 use pipewire as pw;
@@ -15,7 +16,7 @@ use pw::spa::pod::{Object, Pod, Property, PropertyFlags, Value};
 use pw::spa::utils::SpaTypes;
 use pw::types::ObjectType;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -57,6 +58,79 @@ struct State {
     desired: Desired,
     tap: Option<Tap>,
     capture: Option<Capture>,
+    mix: Mix,
+    /// Only the running instance links clips; a one-off command must not.
+    routes: bool,
+}
+
+/// What is needed to let apps that record a microphone hear the sound clips.
+#[derive(Default)]
+struct Mix {
+    /// Clip streams that such apps should hear.
+    clips: HashSet<u32>,
+    /// Recording streams of other apps.
+    recorders: HashSet<u32>,
+    ports: HashMap<u32, Port>,
+    /// Every link: id to (output node, input node).
+    links: HashMap<u32, (u32, u32)>,
+    /// Links we made, by (output port, input port). Dropping one removes it.
+    made: HashMap<(u32, u32), pw::link::Link>,
+}
+
+struct Port {
+    node: u32,
+    input: bool,
+    channel: String,
+}
+
+impl Mix {
+    /// Links every clip into every recorder fed by one of the `mics`.
+    fn route(&mut self, core: &pw::core::CoreRc, mics: &HashSet<u32>) {
+        for &clip in &self.clips {
+            let listening = self
+                .links
+                .values()
+                .filter(|(from, to)| mics.contains(from) && self.recorders.contains(to))
+                .map(|&(_, to)| to);
+            for recorder in listening.collect::<HashSet<_>>() {
+                for (&out, o) in &self.ports {
+                    if o.node != clip || o.input {
+                        continue;
+                    }
+                    for (&inp, i) in &self.ports {
+                        if i.node != recorder
+                            || !i.input
+                            || !soundboard::channels_match(&o.channel, &i.channel)
+                            || self.made.contains_key(&(out, inp))
+                        {
+                            continue;
+                        }
+                        let props = pw::properties::properties! {
+                            "link.output.node" => clip.to_string(),
+                            "link.output.port" => out.to_string(),
+                            "link.input.node" => recorder.to_string(),
+                            "link.input.port" => inp.to_string(),
+                        };
+                        match core.create_object::<pw::link::Link>("link-factory", &props) {
+                            Ok(link) => {
+                                self.made.insert((out, inp), link);
+                            }
+                            Err(e) => eprintln!("pipeq: soundboard: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        self.clips.remove(&id);
+        self.recorders.remove(&id);
+        self.links.remove(&id);
+        if self.ports.remove(&id).is_some() {
+            self.made.retain(|&(o, i), _| o != id && i != id);
+        }
+    }
 }
 
 type Frames = mpsc::Sender<[f32; BANDS]>;
@@ -85,6 +159,7 @@ fn capture(core: &pw::core::CoreRc, tap: &Tap, frames: &Frames) -> Result<Captur
         *pw::keys::MEDIA_ROLE => "DSP",
         *pw::keys::NODE_DONT_RECONNECT => "true",
         "target.object" => name.as_str(),
+        *pw::keys::NODE_NAME => "pipeq-spectrum",
     };
     if !input {
         props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
@@ -175,6 +250,56 @@ impl State {
 }
 
 impl State {
+    fn route(&mut self, core: &pw::core::CoreRc) {
+        if !self.routes || self.mix.clips.is_empty() {
+            return;
+        }
+        let mics = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.device.input)
+            .map(|(&id, _)| id)
+            .collect();
+        self.mix.route(core, &mics);
+    }
+
+    /// Notes the streams, ports and links the soundboard works with.
+    fn observe(&mut self, id: u32, type_: &ObjectType, props: &pw::spa::utils::dict::DictRef) {
+        let number = |key| props.get(key).and_then(|v| v.parse::<u32>().ok());
+        match type_ {
+            ObjectType::Node => {
+                let name = props.get("node.name").unwrap_or_default();
+                if name.starts_with(MIC_PREFIX) {
+                    self.mix.clips.insert(id);
+                } else if props.get("media.class") == Some("Stream/Input/Audio")
+                    // Neither our spectrum nor PipeDuck's voice detector.
+                    && !name.starts_with("pipeq")
+                    && !name.starts_with("pipeduck")
+                {
+                    self.mix.recorders.insert(id);
+                }
+            }
+            ObjectType::Port => {
+                if let Some(node) = number("node.id") {
+                    let port = Port {
+                        node,
+                        input: props.get("port.direction") == Some("in"),
+                        channel: props.get("audio.channel").unwrap_or_default().to_string(),
+                    };
+                    self.mix.ports.insert(id, port);
+                }
+            }
+            ObjectType::Link => {
+                if let (Some(from), Some(to)) =
+                    (number("link.output.node"), number("link.input.node"))
+                {
+                    self.mix.links.insert(id, (from, to));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// (Re)opens the capture for the current target, or closes it.
     fn retap(&mut self, core: &pw::core::CoreRc, frames: &Frames) {
         self.capture = None;
@@ -263,6 +388,7 @@ fn connection(
     devices: &mpsc::Sender<Vec<Device>>,
     tap: &mut Option<Tap>,
     frames: &Frames,
+    routes: bool,
 ) -> Result<bool> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -272,6 +398,7 @@ fn connection(
     let state = Rc::new(RefCell::new(State {
         desired: desired.clone(),
         tap: tap.clone(),
+        routes,
         ..Default::default()
     }));
     state.borrow_mut().retap(&core, frames);
@@ -285,6 +412,11 @@ fn connection(
         .add_listener_local()
         .global(move |global| {
             let Some(props) = global.props else { return };
+            {
+                let mut s = added.borrow_mut();
+                s.observe(global.id, &global.type_, props);
+                s.route(&core_add);
+            }
             if global.type_ != ObjectType::Node || props.get("device.id").is_none() {
                 return;
             }
@@ -314,6 +446,7 @@ fn connection(
             sync(&mut node, &s.desired);
             let wanted = s.tap.as_ref().is_some_and(|t| t.1 == node.device.name);
             s.nodes.insert(global.id, node);
+            s.route(&core_add);
             // The device we were waiting to capture has appeared.
             if wanted {
                 s.retap(&core_add, &frames_add);
@@ -322,6 +455,7 @@ fn connection(
         })
         .global_remove(move |id| {
             let mut s = removed.borrow_mut();
+            s.mix.remove(id);
             if s.nodes.remove(&id).is_some() {
                 s.publish(&tx_rem);
             }
@@ -390,6 +524,7 @@ fn connection(
     *desired = state.borrow().desired.clone();
     *tap = state.borrow().tap.clone();
     state.borrow_mut().nodes.clear();
+    state.borrow_mut().mix = Mix::default();
     Ok(quitting.get())
 }
 
@@ -403,7 +538,8 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn start(desired: Desired) -> Self {
+    /// `routes`: whether to link soundboard clips into recording apps.
+    pub fn start(desired: Desired, routes: bool) -> Self {
         pw::init();
         let (tx, rx) = pw::channel::channel();
         let (device_tx, devices) = mpsc::channel();
@@ -413,7 +549,14 @@ impl Audio {
             let mut desired = desired;
             let mut tap = None;
             loop {
-                match connection(&mut rx, &mut desired, &device_tx, &mut tap, &frame_tx) {
+                match connection(
+                    &mut rx,
+                    &mut desired,
+                    &device_tx,
+                    &mut tap,
+                    &frame_tx,
+                    routes,
+                ) {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(e) => eprintln!("pipeq: {e:#}"),
